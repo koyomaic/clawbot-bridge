@@ -20,6 +20,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { greetingRegExp, pickMode } from "./intent.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = process.env.BRIDGE_ROOT || path.resolve(HERE, "..");
@@ -188,36 +189,74 @@ function pickRoute(text) {
   return FALLBACK;
 }
 
-const GREETING = CFG.greeting_pattern
-  ? new RegExp(CFG.greeting_pattern, "i")
-  : /^(hi|hello|hey|yo|ping|test|ok|早|早安|早上好|你好|您好|在吗|在么|在不在|测试|激活|收到)[\s!！。.~]*$/i;
+const GREETING = greetingRegExp(CFG.greeting_pattern);
 
 let busy = false;
 // 问答串行队列：兜底会接住所有消息，所以并发提问是常态 —— 排队处理，而不是回「稍后再问」
 const chatQueue = [];
 
-function runAgent(route, userText) {
+// 「问答」与「跑批」是两件事，必须分开：
+// 研判类 agent 的系统提示词本身就是日度 SOP，给它 --auto + 全权限后，一句随口的提问
+// 就可能让它真去跑整套流程并写台账（2026-12-03 实测：一句「hi」触发 ledger.py 重写了
+// 49 行的结算字段）。所以默认走问答模式，只有用户明确说要跑，才允许跑批。
+//
+// 判定逻辑在 bridge/intent.mjs 的 pickMode() —— 单独成模块是为了可测（`npm test`），
+// 因为它决定会不会有人在你不知情时拉起一次几十分钟的完整 SOP。
+// 自定义说法：config.json 里设 `run_pattern`（正则源串，大小写不敏感）。
+
+const CHAT_SUFFIX =
+  CFG.chat_suffix ||
+  `【本次是即时问答，不是日度跑批 —— 严格遵守】
+- 直接回答问题，依据是仓库里**已有的产出**（当日/最近的卡、研判、台账、日志、缓存）
+  加上必要的轻量只读查询
+- 禁止执行 SOP 全流程；禁止重跑 run.py / run_daily.py / pipeline / 结算 / 进化 / 评估
+- 禁止派遣子 agent 去跑长任务
+- **禁止写任何文件**：台账、账本、ledger、registry、judgment、卡片、缓存、报告一律只读
+- 禁止 git commit / git push
+- 若这个问题必须靠跑批才能给准确答案：先明说「需要跑批才准，该跑哪一步」，
+  再基于现有数据给出你能给的最好回答，并标注数据时点，**不要擅自开跑**
+- 中文；结论给人话 + 裸数字；数据缺失或过期显式披露时点；不要编造；800 字以内
+`;
+
+const RUN_SUFFIX =
+  CFG.run_suffix ||
+  `【用户明确要求执行完整跑批】
+- 按本仓 SOP 完整执行，产出写到仓库既有位置
+- 仍然**不要 git commit / git push**（归档由外层调度器统一负责）
+- 完成后回复：结论 + 关键数字 + 产出文件路径 + 任何降级/FAIL/争议披露
+- 中文；800 字以内，不要贴长表格或大段日志
+`;
+
+const FALLBACK_SUFFIX =
+  CFG.fallback_suffix ||
+  "要求：中文；结论给人话 + 裸数字；你实际做了什么动作（改了哪个文件、跑了什么命令、提交了什么）要交代清楚；查不到或跑失败照实说并给出试过的路径，不要编造；默认 800 字以内（微信聊天，别贴长表格/代码块）。\n";
+
+function runAgent(route, userText, mode = "chat") {
   return new Promise((resolve) => {
     const promptFile = path.join("/tmp", `clawbot-prompt-${Date.now()}-${Math.random().toString(16).slice(2, 8)}.md`);
-    // 每条路由可以自带 prompt_suffix / timeout / model；兜底助手默认不禁任何动作
-    // （业务路由的默认后缀里有「不要提交 git」，兜底助手不该继承这条）
+    // 兜底助手不受「问答/跑批」区分约束（用户裁定：兜底全权限、啥也不禁）；
+    // 业务路由默认问答模式，只有命中 run_pattern 才走跑批模式
     const suffix =
       route.prompt_suffix ||
       (route === FALLBACK
-        ? "要求：中文；结论给人话 + 裸数字；你实际做了什么动作（改了哪个文件、跑了什么命令、提交了什么）要交代清楚；查不到或跑失败照实说并给出试过的路径，不要编造；默认 800 字以内（微信聊天，别贴长表格/代码块）。\n"
-        : CFG.prompt_suffix ||
-          "要求：结论给人话 + 裸数字；数据缺失显式披露，不要编造；不要提交 git；回复控制在 800 字以内（聊天消息，不要贴长表格/代码块）。\n");
-    const timeout = route.chat_timeout || CHAT_TIMEOUT;
+        ? FALLBACK_SUFFIX
+        : mode === "run"
+          ? RUN_SUFFIX
+          : CHAT_SUFFIX);
+    const timeout =
+      (mode === "run" ? route.run_timeout || CFG.run_timeout : route.chat_timeout) ||
+      (mode === "run" ? 2700 : CHAT_TIMEOUT);
     const model = route.model || CFG.model;
     fs.writeFileSync(
       promptFile,
       (CFG.prompt_prefix || "用户在即时通讯里问：\n\n") + userText + "\n\n" + suffix,
     );
+    const title = mode === "run" ? `${route.label || "chat"}·跑批` : route.label || "chat";
     const inner =
       `cd ${JSON.stringify(route.repo)} && timeout ${timeout} ${AGENT_BIN} run ` +
       `--agent ${route.agent} --auto --archived --standalone ` +
       (model ? `--model ${model} ` : "") +
-      `--title ${JSON.stringify(route.label || "chat")} "$(cat ${promptFile})"`;
+      `--title ${JSON.stringify(title)} "$(cat ${promptFile})"`;
     // 等锁默认 10 分钟：定时跑批可能要跑十几分钟，等它比直接失败更符合「不拒答」
     const child = spawn("flock", ["-w", String(CFG.lock_wait_sec || 600), LOCK_FILE, "/bin/bash", "-c", inner], {
       env: { ...process.env, PYTHONIOENCODING: "utf-8" },
@@ -272,6 +311,12 @@ async function handleCommand(text) {
         `· 其他任何问题 —— ${FALLBACK.label || FALLBACK.agent}（服务器状态、查日志、跑命令、通用问答都能接，不会拒答）`,
       );
     }
+    if (ROUTES.length) {
+      lines.push(
+        "\n说明：问品种问题默认走**问答**——只读当天/最近的产出作答，不改台账、不跑 SOP，1~3 分钟；" +
+          "要跑完整日度流程请明说，例如「FG 重跑一遍夜盘」「MA 出一下今天的卡」。",
+      );
+    }
     lines.push("\n提示：微信 ClawBot 只能回复不能主动推，每天给机器人发一条消息（比如「早」）当天播报才发得出去。");
     return lines.join("\n");
   }
@@ -307,7 +352,11 @@ client.on("message", async (msg) => {
     return;
   }
   // 排队，不拒答：内存不足、锁被占用都只是「会慢」，不构成拒绝回答的理由
-  chatQueue.push({ route, text: String(msg.text) });
+  const isFallback = route === FALLBACK;
+  // 默认问答模式；只有用户明确说要跑（命中 run_pattern）才拉起完整跑批
+  const mode = pickMode(msg.text, { isFallback, runPattern: CFG.run_pattern });
+  const wantsRun = mode === "run";
+  chatQueue.push({ route, text: String(msg.text), mode });
   const pos = chatQueue.length;
   const mem = memAvailableKB();
   const holder = lockHolder();
@@ -315,9 +364,16 @@ client.on("message", async (msg) => {
   if (pos > 1) notes.push(`前面还有 ${pos - 1} 条在处理`);
   if (mem < MIN_MEM_KB) notes.push(`本机可用内存只剩 ${Math.round(mem / 1024)}MB，会偏慢`);
   if (holder) notes.push(`定时跑批「${holder}」占着互斥锁，要排队等它`);
+  const what = isFallback
+    ? "处理中"
+    : wantsRun
+      ? "完整跑批中（按 SOP 执行、会写仓库产出，约 10~30 分钟）"
+      : "问答中（转给该仓 agent，只读现有产出，不跑批不改台账，通常 1~3 分钟）";
+  log(`路由 → ${route.label || route.agent}（${mode}）：${String(msg.text).slice(0, 60)}`);
   await sendRaw(
-    `收到 → ${route.label || route.agent} 处理中，通常 1~5 分钟，跑完直接回你。` +
-      (notes.length ? `\n（${notes.join("；")}）` : ""),
+    `收到 → ${route.label || route.agent} ${what}，跑完直接回你。` +
+      (notes.length ? `\n（${notes.join("；")}）` : "") +
+      (!isFallback && !wantsRun ? "\n需要完整跑批请明说，例如「FG 重跑一遍夜盘」。" : ""),
   );
   pumpChat().catch((e) => log("pumpChat 异常", String(e)));
 });
