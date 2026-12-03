@@ -49,9 +49,15 @@ const FLUSH_INTERVAL = (CFG.flush_interval_sec || 60) * 1000;
 const FLUSH_BATCH = CFG.flush_batch || 6;
 const CHUNK = CFG.chunk_size || 1800;
 const ROUTES = Array.isArray(CFG.routes) ? CFG.routes : [];
+// 兜底路由：没命中任何关键词的消息交给它，**绝不拒答**。
+// 不配 fallback 时才会回 unrouted_reply（纯播报部署可以这么用）。
+const FALLBACK =
+  CFG.fallback && CFG.fallback.repo && CFG.fallback.agent ? CFG.fallback : null;
 const AGENT_BIN = CFG.agent_bin || "opencode";
 const CHAT_TIMEOUT = CFG.chat_timeout || 900;
-const MIN_MEM_KB = CFG.min_mem_kb || 350000;
+// 可用内存低于此值只在回复里加一句「会偏慢」的提示，**不再拒绝回答**
+// （本机 1.6GB 物理 + 4GB swap，常态可用就只有 300~500MB，350MB 的旧阈值几乎必然误拦）
+const MIN_MEM_KB = CFG.min_mem_kb || 120000;
 const LOCK_FILE = CFG.lock_file || path.join(ROOT, "data", "job.lock");
 
 // ------------------------------------------------------------------ 日志
@@ -173,9 +179,13 @@ function pickRoute(text) {
   for (const r of ROUTES) {
     if ((r.match || []).some((k) => t.includes(String(k).toLowerCase()))) return r;
   }
-  // 刻意不做「认不出就跑默认 agent」的兜底：一句「hi」拉起一次完整跑批，
-  // 白烧 token 还占互斥锁，甚至可能触发业务侧的写操作。
-  return null;
+  // 没命中关键词 → 交给兜底助手，**不拒答**。
+  //
+  // 2026-12-03 的教训不是「不该兜底」，而是「兜底目标选错了」：早期版本把认不出的消息
+  // 甩给某个业务研判 agent，结果一句「hi」拉起一次完整跑批——白烧 token、占住互斥锁、
+  // 还触发了业务侧未授权的写操作。正确解法是兜底给一个与业务仓无关的通用助手：
+  // 它照样什么都能答、能动，但不会污染业务数据。
+  return FALLBACK;
 }
 
 const GREETING = CFG.greeting_pattern
@@ -183,24 +193,33 @@ const GREETING = CFG.greeting_pattern
   : /^(hi|hello|hey|yo|ping|test|ok|早|早安|早上好|你好|您好|在吗|在么|在不在|测试|激活|收到)[\s!！。.~]*$/i;
 
 let busy = false;
+// 问答串行队列：兜底会接住所有消息，所以并发提问是常态 —— 排队处理，而不是回「稍后再问」
+const chatQueue = [];
 
 function runAgent(route, userText) {
   return new Promise((resolve) => {
     const promptFile = path.join("/tmp", `clawbot-prompt-${Date.now()}-${Math.random().toString(16).slice(2, 8)}.md`);
+    // 每条路由可以自带 prompt_suffix / timeout / model；兜底助手默认不禁任何动作
+    // （业务路由的默认后缀里有「不要提交 git」，兜底助手不该继承这条）
+    const suffix =
+      route.prompt_suffix ||
+      (route === FALLBACK
+        ? "要求：中文；结论给人话 + 裸数字；你实际做了什么动作（改了哪个文件、跑了什么命令、提交了什么）要交代清楚；查不到或跑失败照实说并给出试过的路径，不要编造；默认 800 字以内（微信聊天，别贴长表格/代码块）。\n"
+        : CFG.prompt_suffix ||
+          "要求：结论给人话 + 裸数字；数据缺失显式披露，不要编造；不要提交 git；回复控制在 800 字以内（聊天消息，不要贴长表格/代码块）。\n");
+    const timeout = route.chat_timeout || CHAT_TIMEOUT;
+    const model = route.model || CFG.model;
     fs.writeFileSync(
       promptFile,
-      (CFG.prompt_prefix || "用户在即时通讯里问：\n\n") +
-        userText +
-        "\n\n" +
-        (CFG.prompt_suffix ||
-          "要求：结论给人话 + 裸数字；数据缺失显式披露，不要编造；不要提交 git；回复控制在 800 字以内（聊天消息，不要贴长表格/代码块）。\n"),
+      (CFG.prompt_prefix || "用户在即时通讯里问：\n\n") + userText + "\n\n" + suffix,
     );
     const inner =
-      `cd ${JSON.stringify(route.repo)} && timeout ${CHAT_TIMEOUT} ${AGENT_BIN} run ` +
+      `cd ${JSON.stringify(route.repo)} && timeout ${timeout} ${AGENT_BIN} run ` +
       `--agent ${route.agent} --auto --archived --standalone ` +
-      (CFG.model ? `--model ${CFG.model} ` : "") +
+      (model ? `--model ${model} ` : "") +
       `--title ${JSON.stringify(route.label || "chat")} "$(cat ${promptFile})"`;
-    const child = spawn("flock", ["-w", String(CFG.lock_wait_sec || 20), LOCK_FILE, "/bin/bash", "-c", inner], {
+    // 等锁默认 10 分钟：定时跑批可能要跑十几分钟，等它比直接失败更符合「不拒答」
+    const child = spawn("flock", ["-w", String(CFG.lock_wait_sec || 600), LOCK_FILE, "/bin/bash", "-c", inner], {
       env: { ...process.env, PYTHONIOENCODING: "utf-8" },
     });
     let out = "";
@@ -248,6 +267,11 @@ async function handleCommand(text) {
       lines.push(`· ${(r.match || []).join("/")} —— ${r.label || r.agent}（例：「${(r.match || [])[0]} ${CFG.help_example_suffix || "现在怎么看"}」）`);
     }
     if (!ROUTES.length) lines.push("（未配置问答路由，本桥只做播报）");
+    if (FALLBACK) {
+      lines.push(
+        `· 其他任何问题 —— ${FALLBACK.label || FALLBACK.agent}（服务器状态、查日志、跑命令、通用问答都能接，不会拒答）`,
+      );
+    }
     lines.push("\n提示：微信 ClawBot 只能回复不能主动推，每天给机器人发一条消息（比如「早」）当天播报才发得出去。");
     return lines.join("\n");
   }
@@ -273,41 +297,68 @@ client.on("message", async (msg) => {
 
   const route = pickRoute(msg.text);
   if (!route) {
+    // 只有「既没命中关键词、又没配 fallback」才会走到这里。
+    // 配了 fallback 就永远有兜底，不会拒答。
+    log("无路由且未配置 fallback，回退提示");
     await sendRaw(
       CFG.unrouted_reply ||
-        "没认出该交给谁处理。发「帮助」看可用关键词与指令。",
+        "本桥未配置兜底助手，没认出该交给谁处理。发「帮助」看可用关键词与指令。",
     );
     return;
   }
-  if (busy) {
-    await sendRaw(`上一个「${route.label || route.agent}」问答还在跑，稍后再问（发「状态」看进度）。`);
-    return;
-  }
+  // 排队，不拒答：内存不足、锁被占用都只是「会慢」，不构成拒绝回答的理由
+  chatQueue.push({ route, text: String(msg.text) });
+  const pos = chatQueue.length;
   const mem = memAvailableKB();
-  if (mem < MIN_MEM_KB) {
-    await sendRaw(
-      `本机可用内存只剩 ${Math.round(mem / 1024)} MB，现在起跑批容易被 OOM 杀。` +
-        `等定时任务跑完再问，或发「状态」查看。`,
-    );
-    return;
-  }
+  const holder = lockHolder();
+  const notes = [];
+  if (pos > 1) notes.push(`前面还有 ${pos - 1} 条在处理`);
+  if (mem < MIN_MEM_KB) notes.push(`本机可用内存只剩 ${Math.round(mem / 1024)}MB，会偏慢`);
+  if (holder) notes.push(`定时跑批「${holder}」占着互斥锁，要排队等它`);
+  await sendRaw(
+    `收到 → ${route.label || route.agent} 处理中，通常 1~5 分钟，跑完直接回你。` +
+      (notes.length ? `\n（${notes.join("；")}）` : ""),
+  );
+  pumpChat().catch((e) => log("pumpChat 异常", String(e)));
+});
 
+// 当前持有全局跑批锁的任务名（没有则 null）
+function lockHolder() {
+  try {
+    return fs.readFileSync(BUSY_FILE, "utf-8").trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+// 串行处理问答队列：一条跑完再跑下一条（本机内存小，且与定时跑批共用一把锁）
+async function pumpChat() {
+  if (busy) return;
+  const item = chatQueue.shift();
+  if (!item) return;
+  const { route, text } = item;
   busy = true;
-  await sendRaw(`收到 → ${route.label || route.agent} 开始跑，通常 1~5 分钟，跑完直接回你。`);
   const t0 = Date.now();
-  const { code, out } = await runAgent(route, msg.text);
-  busy = false;
-  const secs = Math.round((Date.now() - t0) / 1000);
-  const body = (out || "").trim();
-  if (code !== 0) {
-    await sendRaw(
-      `${route.label || route.agent} 跑批失败（退出码 ${code}，用时 ${secs}s）。输出末段：\n${body.slice(-1200) || "(无输出)"}`,
-    );
-  } else {
-    await sendRaw(`${route.label || route.agent}（用时 ${secs}s）\n\n${body.slice(-(CFG.reply_tail || 3000)) || "(无输出)"}`);
+  try {
+    const { code, out } = await runAgent(route, text);
+    const secs = Math.round((Date.now() - t0) / 1000);
+    const body = (out || "").trim();
+    const tag = route.label || route.agent;
+    if (code === 124) {
+      await sendRaw(`${tag} 超时被杀（用时 ${secs}s）。问题可以拆小一点再问，或发「状态」看本机负载。`);
+    } else if (code !== 0) {
+      await sendRaw(`${tag} 执行失败（退出码 ${code}，用时 ${secs}s）。输出末段：\n${body.slice(-1200) || "(无输出)"}`);
+    } else {
+      await sendRaw(`${tag}（用时 ${secs}s）\n\n${body.slice(-(CFG.reply_tail || 3000)) || "(无输出)"}`);
+    }
+  } catch (e) {
+    await sendRaw(`${route.label || route.agent} 处理异常：${String(e?.message || e)}`);
+  } finally {
+    busy = false;
   }
   flushQueue("问答结束").catch(() => {});
-});
+  if (chatQueue.length) pumpChat().catch((e) => log("pumpChat 异常", String(e)));
+}
 
 client.on("error", (err, accountId) => log("client error", accountId || "", String(err?.message || err)));
 client.on("session_status", (s) => log("session_status", JSON.stringify(s)));
@@ -326,6 +377,7 @@ const server = http.createServer((req, res) => {
       peer: PEER,
       pending: fs.readdirSync(PENDING).filter((f) => f.endsWith(".json")).length,
       routes: ROUTES.map((r) => r.label || r.agent),
+      fallback: FALLBACK ? FALLBACK.label || FALLBACK.agent : null,
       mem_available_mb: Math.round(memAvailableKB() / 1024),
     });
   }

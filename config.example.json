@@ -11,27 +11,45 @@
   "chunk_size": 1800,
   "send_interval_ms": 600,
 
-  "_问答": "以下控制「微信里发消息 → 无头起 agent → 回复」。routes 留空 = 纯播报桥，不做问答路由",
+  "_问答": "以下控制「微信里发消息 → 无头起 agent → 回复」。routes 与 fallback 都留空 = 纯播报桥",
   "agent_bin": "opencode",
   "model": "",
   "chat_timeout": 900,
   "lock_file": "",
-  "lock_wait_sec": 20,
-  "min_mem_kb": 350000,
+  "_lock_wait_sec": "问答要等定时跑批释放互斥锁；跑批可能十几分钟，等它比直接失败好，默认 600",
+  "lock_wait_sec": 600,
+  "_min_mem_kb": "可用内存低于此值只在回复里提示「会偏慢」，不拒绝回答。小内存机器（1~2GB + swap）常态可用就只有 300~500MB，别设太高",
+  "min_mem_kb": 120000,
   "reply_tail": 3000,
+
   "routes": [
     {
+      "_说明": "关键词命中就走这条；match 里任意一个子串命中即可（大小写不敏感）",
       "label": "示例：代码审查",
       "match": ["代码", "review", "cr"],
       "repo": "/absolute/path/to/your/repo",
-      "agent": "code-reviewer"
+      "agent": "code-reviewer",
+      "_可选覆盖": "chat_timeout / model / prompt_suffix 都可按路由单独覆盖，省略则用上面的全局值",
+      "chat_timeout": 900
     }
   ],
+
+  "_兜底": "没命中任何关键词的消息交给 fallback，绝不拒答。强烈建议配置——否则用户随便发句话就只会收到「发帮助看菜单」。repo 指向一个与业务无关的目录，agent 用你自己的通用助手；这样兜底什么都能答、都能做，又不会污染业务仓数据",
+  "fallback": {
+    "label": "兜底助手",
+    "repo": "/absolute/path/to/assistant/workspace",
+    "agent": "assistant",
+    "chat_timeout": 600
+  },
+
   "prompt_prefix": "用户在即时通讯里问：\n\n",
+  "_prompt_suffix": "业务路由的默认后缀含「不要提交 git」；fallback 若不指定 prompt_suffix，会用另一套不含该限制的默认文案（兜底助手通常需要有动手权限）",
   "prompt_suffix": "要求：结论给人话 + 裸数字；数据缺失显式披露，不要编造；不要提交 git；回复控制在 800 字以内。\n",
+
   "greeting_pattern": "^(hi|hello|早|你好|在吗|测试)[\\s!！。.~]*$",
+  "_greeting": "打招呼类消息只刷新回复上下文 + 回一句确认，不起任何 agent。这是刻意的：ClawBot 需要用户先发话才能回复，每天一句「早」就换来当天播报可达，不该有副作用",
   "greeting_ack": "",
-  "unrouted_reply": "没认出该交给谁处理。发「帮助」看可用关键词与指令。",
+  "unrouted_reply": "（仅在没配 fallback 时才会用到）没认出该交给谁处理。发「帮助」看可用关键词与指令。",
   "help_header": "可用指令：",
   "help_example_suffix": "现在怎么看",
 

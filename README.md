@@ -89,13 +89,14 @@ cron/脚本 ──► 队列文件（data/outbox/pending/*.json）
 - 🧾 **可靠投递**：落盘队列、原子写入（`rename`）、发送后归档、超长自动分片（默认 1800 字/条）
 - 📮 **双通道**：可选同时镜像到钉钉企业机器人单聊（微信发不出去时的兜底）
 
-**问答入口（可选，`routes` 留空即关闭）**
+**问答入口（可选，`routes` 与 `fallback` 都留空即关闭）**
 
 - 💬 **关键词路由**：微信里发「xxx 现在怎么看」→ 在指定目录无头起 `opencode run --agent <id>`
   → 结果直接回到微信
 - 🔒 **与定时任务互斥**：问答和 cron 跑批共用一把 `flock`，不会两个 LLM 会话抢内存
 - 🧠 **内存护栏**：可用内存低于阈值（默认 350MB）时拒绝起跑并回提示，而不是被 OOM 杀掉
-- 🚫 **不做兜底路由**：认不出关键词就回帮助，**绝不**默认拉起 agent
+- 🧷 **兜底不拒答**：没命中关键词的消息一律交给通用助手（`fallback`），任何提问都有实质回应
+- 🔢 **问答串行排队**：并发提问不会互相打断，也不会被「正在忙」挡回去，只告诉你排在第几位
 
 **运维友好**
 
@@ -260,7 +261,8 @@ curl -s -X POST http://127.0.0.1:8787/push \
 
 ## 微信问答路由（可选）
 
-在 `config.json` 里配 `routes`，微信消息就会按关键词路由到指定的 CLI agent：
+在 `config.json` 里配 `routes`，微信消息就会按关键词路由到指定的 CLI agent；
+**再配一个 `fallback`，没命中关键词的消息也照样有人接**：
 
 ```jsonc
 {
@@ -268,49 +270,69 @@ curl -s -X POST http://127.0.0.1:8787/push \
   "model": "provider/model-id",
   "chat_timeout": 900,
   "lock_file": "/var/lib/clawbot/data/job.lock",   // 与 cron 跑批共用同一把锁
-  "min_mem_kb": 350000,
+  "lock_wait_sec": 600,        // 跑批可能十几分钟，等它比直接失败好
+  "min_mem_kb": 120000,        // 只是「会偏慢」的提示阈值，不拒绝回答
   "routes": [
     { "label": "代码审查", "match": ["代码", "review", "cr"],
       "repo": "/srv/projects/my-app", "agent": "code-reviewer" },
     { "label": "运维助手", "match": ["服务器", "磁盘", "日志"],
       "repo": "/srv/ops", "agent": "ops-agent" }
-  ]
+  ],
+  "fallback": {                // 兜底：认不出的消息全归它
+    "label": "兜底助手",
+    "repo": "/srv/assistant",  // 指向一个与业务无关的工作区
+    "agent": "assistant",
+    "chat_timeout": 600
+  }
 }
 ```
 
 命中后桥执行：
 
 ```bash
-flock -w 20 <lock_file> /bin/bash -c \
+flock -w 600 <lock_file> /bin/bash -c \
   'cd <repo> && timeout 900 opencode run --agent <agent> --model <model> \
    --auto --archived --standalone --title "<label>" "$(cat <临时 prompt 文件>)"'
 ```
 
-先回一句「开始跑」，跑完把输出末段（默认 3000 字）发回来。
+先回一句「处理中」（如果前面有排队、内存偏紧、或锁被定时跑批占着，会一并说明原因），
+跑完把输出末段（默认 3000 字）发回来。每条路由都能单独覆盖 `chat_timeout` / `model` /
+`prompt_suffix`。
 
 ### 内置指令
 
 | 发什么 | 回什么 |
 |---|---|
 | `状态` / `status` / `队列` | 账户、回复上下文、队列积压、互斥锁持有者、可用内存 |
-| `帮助` / `help` / `菜单` | 从 `routes` 自动生成的指令表 |
-| `早` / `hi` / `你好` / `测试` … | 只刷新上下文 + 回一句确认，**不起跑批** |
+| `帮助` / `help` / `菜单` | 从 `routes` + `fallback` 自动生成的指令表 |
+| `早` / `hi` / `你好` / `测试` … | 只刷新上下文 + 回一句确认，**不起 agent** |
+| 其他任何内容 | 命中 `routes` 就交给对应 agent；否则交给 `fallback` |
 
-### 两个刻意的设计决定
+### 三个刻意的设计决定
 
-1. **认不出关键词不兜底跑 agent。** 早期版本有个 `default_route`，结果一句「hi」
-   拉起了一次完整跑批：白烧 token、占住互斥锁、还触发了业务侧本不该发生的写操作
-   （一次未授权的数据重算，事后回滚）。现在认不出就回帮助，宁可不干活。
+1. **兜底必须有，但兜底目标不能是业务 agent。** 早期版本有个 `default_route` 指向业务
+   研判 agent，结果一句「hi」拉起了一次完整跑批：白烧 token、占住互斥锁、还触发了业务侧
+   本不该发生的写操作（一次未授权的数据重算，事后回滚）。
+   一度改成「认不出就回帮助」——**那其实是把问题换成了对用户拒答**，同样不对。
+   正确解法是：兜底交给一个**与业务仓无关的通用助手**（`fallback.repo` 指向独立工作区）。
+   它什么都能答、都能做，但不会污染业务数据。
 2. **打招呼类单独识别。** 用户每天那句激活上下文的「早」不应该有副作用，
-   所以它走独立分支，只回确认信息。正则可用 `greeting_pattern` 覆盖。
+   所以它走独立分支，只回确认信息、不起 agent。正则可用 `greeting_pattern` 覆盖。
+3. **资源紧张只提示、不拒答。** 内存低于 `min_mem_kb`、锁被定时跑批占着、前面还有排队——
+   这些都只在「处理中」那句里附一条说明，然后照常排队执行。拒答的代价（用户以为机器人坏了）
+   比等几分钟更高。
 
 ### 并发与安全
 
-- 问答与 cron 跑批共用 `lock_file`，等锁默认 20 秒，等不到就回"正在跑批，稍后再问"
-- 可用内存低于 `min_mem_kb` 时拒绝起跑（小内存机器上 LLM 会话很容易被 OOM 杀）
+- 问答之间**串行排队**（`chatQueue`），一条跑完再跑下一条；提问时告诉你前面还有几条
+- 问答与 cron 跑批共用 `lock_file`，等锁默认 600 秒（跑批通常十几分钟，等它比失败好）
+- 可用内存低于 `min_mem_kb` 时**只提示不拒绝**；小内存机器建议先加 swap（见下文）
 - 用户消息内容会拼进 prompt：**这等于给了微信对端一个执行你 agent 的入口**。
-  只有你自己的微信能发消息给这个机器人，但仍建议 agent 侧配好权限（本项目示例用的
-  `opencode` agent 都带 `permissions` 白名单），并且**不要**把路由指向有破坏性权限的 agent
+  只有你自己的微信能发消息给这个机器人，但风险仍然实在：
+  - `routes` 建议指向权限受限的业务 agent（示例里的 `opencode` agent 都带 `permissions`）
+  - `fallback` 按需求可以给全权限（用户裁定「兜底啥也不禁」），那就等于把一台机器的
+    shell 挂在微信上 —— 请确认只有你能给这个机器人发消息，并自己承担误操作风险
+  - HTTP 桥本身**没有任何鉴权**，只监听 `127.0.0.1`，别暴露公网
 
 ---
 
@@ -330,10 +352,11 @@ flock -w 20 <lock_file> /bin/bash -c \
 | `model` | 空 | 传给 `--model`；留空则用 CLI 默认模型 |
 | `chat_timeout` | `900` | 单次问答超时（秒） |
 | `lock_file` | `$BRIDGE_ROOT/data/job.lock` | 互斥锁路径，**与你的 cron 用同一个**才能互斥 |
-| `lock_wait_sec` | `20` | 等锁时长 |
-| `min_mem_kb` | `350000` | 低于此可用内存不起跑问答 |
+| `lock_wait_sec` | `600` | 等互斥锁时长；定时跑批可能十几分钟，等它比直接失败好 |
+| `min_mem_kb` | `120000` | 低于此可用内存只在回复里提示「会偏慢」，**不拒绝回答** |
 | `reply_tail` | `3000` | 回复取输出末尾多少字 |
-| `routes` | `[]` | 问答路由表；空数组 = 纯播报桥 |
+| `routes` | `[]` | 关键词问答路由表；空数组 = 只靠 `fallback` 或纯播报桥 |
+| `fallback` | `null` | **兜底路由**：没命中关键词的消息交给它，绝不拒答。需含 `repo` + `agent`，可选 `label` / `chat_timeout` / `model` / `prompt_suffix`。不配则回 `unrouted_reply` |
 | `prompt_prefix` / `prompt_suffix` | 见模板 | 拼在用户消息前后的固定指令 |
 | `greeting_pattern` | 中英打招呼正则 | 命中则只回确认，不起跑批 |
 | `greeting_ack` / `unrouted_reply` / `help_header` / `help_example_suffix` | 内置文案 | 自定义回复文案 |
@@ -418,8 +441,11 @@ systemd 单元里已经带了 `MemoryMax=320M` / `MemoryHigh=240M`，按机器�
 | 发出去的长消息被截断 | 超过 `max_text`（默认 3800） | 调大 `max_text`，或自己拆条 |
 | 一条消息变成好几条 | 超过 `chunk_size` 被分片 | 正常行为；调大 `chunk_size` 可减少分片 |
 | 钉钉侧推送"成功"但微信没收到 | 桥没起 / 队列积压 | `curl /health`、`push.py --status` |
-| 问答一直回"上一个还在跑" | 上次跑批没结束或锁没释放 | 看 `data/current_job.txt`，必要时 `pkill -f opencode` |
-| 问答回"内存只剩 xx MB" | 触发内存护栏 | 关别的进程，或调低 `min_mem_kb`（有 swap 的前提下） |
+| 回复里说"前面还有 N 条在处理" | 问答串行排队中（正常行为） | 等即可；`data/current_job.txt` 看当前是谁在跑 |
+| 回复里说"定时跑批占着互斥锁" | cron 跑批持锁，问答在等（默认最多 600s） | 正常；跑批结束会自动继续。嫌久可调小 `lock_wait_sec` |
+| 回复里说"可用内存只剩 xx MB，会偏慢" | 低于 `min_mem_kb` 提示阈值 | 只是提示，仍会执行；想少看到它就加 swap 或调低阈值 |
+| 问答等了很久最后回"超时被杀" | 超过 `chat_timeout`（默认 900s） | 把问题拆小，或调大对应路由的 `chat_timeout` |
+| 回"本桥未配置兜底助手" | 消息没命中 `routes`，且没配 `fallback` | 配一个 `fallback`（见「微信问答路由」），兜底不该缺 |
 | 登录二维码扫不出来 | 终端字体/行距问题 | 用它同时打印的 URL 生成二维码再扫 |
 | 登录窗口超时 | 8 分钟内没扫，且自动刷新 3 次用完 | 重跑 `npm run login` |
 
