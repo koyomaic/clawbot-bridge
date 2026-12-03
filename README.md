@@ -466,7 +466,8 @@ clawbot-bridge/
 │   └── clawbot-bridge.service  systemd 单元模板
 ├── config.example.json       配置模板（带逐字段说明）
 ├── package.json
-├── LICENSE
+├── LICENSE                   MIT
+├── NOTICE                    第三方组件与商标声明
 └── README.md
 ```
 
@@ -483,4 +484,4 @@ clawbot-bridge/
 
 ## License
 
-MIT © 2026 koyomaic — 见 [LICENSE](LICENSE)
+MIT © 2026 koyomaic — 见 [LICENSE](LICENSE)；第三方组件与商标声明见 [NOTICE](NOTICE)。

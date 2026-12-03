@@ -19,17 +19,3 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
----
-
-本项目依赖并致谢：
-
-- wechat-channel (c) nanbingxyz, MIT License
-  https://github.com/nanbingxyz/wechat-channel
-  独立的微信 iLink Bot API 客户端（QR 登录 / 长轮询收消息 / 发文本与媒体）。
-  它本身是 @tencent-weixin/openclaw-weixin 的去 OpenClaw 依赖改造版。
-
-- qrcode-terminal, MIT License（终端 ASCII 二维码渲染）
-
-微信 ClawBot 与 iLink Bot API 是腾讯的产品与接口，本项目与腾讯无关联、未获腾讯背书。
-所有商标归各自所有者。

@@ -1,0 +1,35 @@
+clawbot-bridge
+Copyright (c) 2026 koyomaic
+
+This product is licensed under the MIT License (see LICENSE).
+
+--------------------------------------------------------------------
+Third-party components
+--------------------------------------------------------------------
+
+wechat-channel
+  Copyright (c) nanbingxyz — MIT License
+  https://github.com/nanbingxyz/wechat-channel
+
+  Standalone client for Tencent's WeChat iLink Bot API (QR login, long-poll
+  message receiving, text/media sending). It is itself a de-OpenClaw'd
+  derivative of @tencent-weixin/openclaw-weixin. All WeChat send/receive
+  capability in this project comes from it.
+
+qrcode-terminal
+  MIT License
+  https://www.npmjs.com/package/qrcode-terminal
+
+  Renders the login QR code as ASCII art in the terminal.
+
+--------------------------------------------------------------------
+Trademarks / disclaimer
+--------------------------------------------------------------------
+
+WeChat, ClawBot and the iLink Bot API are products and interfaces of Tencent.
+This project is not affiliated with, endorsed by, or sponsored by Tencent.
+All trademarks are the property of their respective owners.
+
+DingTalk is a product of Alibaba. The DingTalk webhook compatibility shim and
+the optional mirroring feature in this project are not affiliated with or
+endorsed by Alibaba.
