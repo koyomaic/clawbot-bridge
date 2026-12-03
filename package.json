@@ -1,0 +1,28 @@
+{
+  "name": "clawbot-bridge",
+  "version": "0.1.0",
+  "description": "把微信 ClawBot 接进任意应用：播报队列 + 钉钉 webhook 兼容 + 关键词路由到 CLI agent，不需要 OpenClaw",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "start": "node bridge/bot.mjs",
+    "login": "node bridge/login.mjs",
+    "push": "python3 client/push.py"
+  },
+  "dependencies": {
+    "qrcode-terminal": "^0.12.0",
+    "wechat-channel": "^1.1.0"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "license": "MIT",
+  "keywords": [
+    "wechat",
+    "clawbot",
+    "ilink",
+    "bridge",
+    "notification",
+    "dingtalk-shim"
+  ]
+}

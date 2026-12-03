@@ -1,0 +1,15 @@
+# ---- 凭证与密钥：一个都不能入库 ----
+config.json
+state/
+data/peer.json
+
+# ---- 运行时产物 ----
+data/
+logs/
+*.log
+
+# ---- 依赖与缓存 ----
+node_modules/
+__pycache__/
+*.pyc
+.DS_Store

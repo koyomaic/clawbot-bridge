@@ -1,0 +1,24 @@
+[Unit]
+Description=WeChat ClawBot bridge (broadcast queue + optional agent routing)
+Documentation=https://github.com/koyomaic/clawbot-bridge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=__BRIDGE_DIR__
+ExecStart=/usr/bin/env node __BRIDGE_DIR__/bridge/bot.mjs
+Restart=always
+RestartSec=10
+Environment=NODE_ENV=production
+Environment=BRIDGE_ROOT=__BRIDGE_ROOT__
+Environment=BRIDGE_CONFIG=__BRIDGE_CONFIG__
+Environment=BRIDGE_STATE=__BRIDGE_STATE__
+# 小内存机器上给个硬上限，别让桥把别的进程挤爆（按需调整或删除）
+MemoryMax=320M
+MemoryHigh=240M
+StandardOutput=append:__BRIDGE_ROOT__/logs/bridge.stdout.log
+StandardError=append:__BRIDGE_ROOT__/logs/bridge.stderr.log
+
+[Install]
+WantedBy=multi-user.target
