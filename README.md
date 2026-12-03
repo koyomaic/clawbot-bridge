@@ -222,7 +222,7 @@ crontab 示例：
 | `POST` | `/push` | 入队一条消息：`{"title":"…","text":"…","source":"…"}` |
 | `POST` | `/dingtalk` | 钉钉 webhook 兼容入口（见下） |
 | `POST` | `/notify` | 只触发一次 flush，不入队（`push.py` 用的就是它） |
-| `GET` | `/health` | 账户 / peer / 积压数 / 路由 / 可用内存 |
+| `GET` | `/health` | 账户 / peer / 积压数 / 路由 / 可用内存 / **发送端健康度** |
 
 ```bash
 curl -s -X POST http://127.0.0.1:8787/push \
@@ -231,8 +231,17 @@ curl -s -X POST http://127.0.0.1:8787/push \
 # {"errcode":0,"errmsg":"queued"}
 ```
 
-**注意**：所有 POST 都返回 `{"errcode":0,...}` —— 这是为了兼容钉钉 webhook 的调用方
-（它们只看 `errcode == 0` 判成功）。默认只监听 `127.0.0.1`，**不要**直接暴露到公网。
+**返回码约定**：成功入队返回 `{"errcode":0,"errmsg":"queued"}`（HTTP 200）——
+兼容只看 `errcode == 0` 判成功的钉钉 webhook 调用方。
+**报文认不出来时返回 HTTP 400 + `{"errcode":400,"errmsg":"<原因>"}`**，不会假装成功。
+
+> 这一条是踩坑换来的：早期版本对任何报文都回 `errcode:0`，于是钉钉 text 报文
+> `{"msgtype":"text","text":{"content":"…"}}` 被 `doc.text || ""` 取成**对象**、
+> `String()` 之后变成字面量 `"[object Object]"` 一路发到微信上，调用方还以为成功了。
+> 现在解析逻辑在 `bridge/payload.mjs`，非字符串的 `text` 必须被明确解开或明确拒绝，
+> 绝不允许靠 `String()` 兜底；`npm test` 里有专门一组断言盯着这件事。
+
+默认只监听 `127.0.0.1`，**不要**直接暴露到公网。
 
 ### C. 已有钉钉推送的项目：改一行配置
 
@@ -244,12 +253,16 @@ curl -s -X POST http://127.0.0.1:8787/push \
 + "webhook": "http://127.0.0.1:8787/dingtalk"
 ```
 
-桥认这三种载荷，自动提取标题与正文：
+桥认这些载荷，自动提取标题与正文（完整清单见 `bridge/payload.mjs`）：
 
 ```jsonc
 {"msgtype": "markdown", "markdown": {"title": "标题", "text": "正文"}}   // 钉钉 markdown
 {"msgtype": "text", "text": {"content": "正文"}}                        // 钉钉 text
+{"msgtype": "link", "link": {"title": "…", "text": "…", "messageUrl": "…"}}
+{"msgtype": "actionCard", "actionCard": {"title": "…", "text": "…", "btns": [...]}}
+{"msgtype": "feedCard", "feedCard": {"links": [...]}}
 {"title": "标题", "text": "正文", "source": "my-app"}                   // 本桥原生
+裸文本 body（curl --data-binary 'hello'）                                // 当正文收
 ```
 
 **实测案例**：某研究类项目的 `dt_push.py` 会自动探测 `data/dt_webhook.json` 或
@@ -370,7 +383,9 @@ flock -w 600 <lock_file> /bin/bash -c \
 | `flush_batch` | `6` | 单次 flush 最多发几条（避免一次刷屏） |
 | `chunk_size` | `1800` | 单条消息超过就分片（优先在换行处切） |
 | `send_interval_ms` | `600` | 分片之间的间隔，轻微节流 |
-| `max_text` | `3800` | 入队正文长度上限，超出截断 |
+| `send_fail_threshold` | `3` | 连续发送失败多少次后进入退避（见「发送端故障」） |
+| `send_fail_cooldown_sec` | `600` | 退避时长；期间不再尝试发送，用户来消息会立刻解除 |
+| `max_text` | `3800` | 入队正文长度上限，超出截断并附一行截断提示 |
 | `agent_bin` | `opencode` | 问答路由用的 CLI |
 | `model` | 空 | 传给 `--model`；留空则用 CLI 默认模型 |
 | `chat_timeout` | `900` | 单次**问答**超时（秒） |
@@ -470,6 +485,10 @@ systemd 单元里已经带了 `MemoryMax=320M` / `MemoryHigh=240M`，按机器�
 | 发出去的长消息被截断 | 超过 `max_text`（默认 3800） | 调大 `max_text`，或自己拆条 |
 | 一条消息变成好几条 | 超过 `chunk_size` 被分片 | 正常行为；调大 `chunk_size` 可减少分片 |
 | 钉钉侧推送"成功"但微信没收到 | 桥没起 / 队列积压 | `curl /health`、`push.py --status` |
+| 钉钉侧推送返回 `errcode:400` | 报文里没有可识别的正文字段 | 看 `errmsg` 里列出的 `msgtype` 与 `keys`，对照 `bridge/payload.mjs` 支持的形状 |
+| 日志 `sendText 失败（连续第 N 次）：prepare failed` | 服务端不认当前上下文；**本地查不出来**（`getReplyCapability` 仍报可回复） | 让用户给机器人发一条消息即可复位（见下） |
+| `/health` 里 `send.degraded` 为 `true` | 连续失败达阈值，桥正在退避不重试 | 同上：发一条消息；或等 `send.retry_in_sec` 归零 |
+| 微信里发的消息内容变成 `[object Object]` | 老版本对钉钉 text 报文取值有 bug | 升级到含 `bridge/payload.mjs` 的版本；`npm test` 有回归断言 |
 | 回复里说"前面还有 N 条在处理" | 问答串行排队中（正常行为） | 等即可；`data/current_job.txt` 看当前是谁在跑 |
 | 回复里说"定时跑批占着互斥锁" | cron 跑批持锁，问答在等（默认最多 600s） | 正常；跑批结束会自动继续。嫌久可调小 `lock_wait_sec` |
 | 回复里说"可用内存只剩 xx MB，会偏慢" | 低于 `min_mem_kb` 提示阈值 | 只是提示，仍会执行；想少看到它就加 swap 或调低阈值 |
@@ -477,6 +496,32 @@ systemd 单元里已经带了 `MemoryMax=320M` / `MemoryHigh=240M`，按机器�
 | 回"本桥未配置兜底助手" | 消息没命中 `routes`，且没配 `fallback` | 配一个 `fallback`（见「微信问答路由」），兜底不该缺 |
 | 登录二维码扫不出来 | 终端字体/行距问题 | 用它同时打印的 URL 生成二维码再扫 |
 | 登录窗口超时 | 8 分钟内没扫，且自动刷新 3 次用完 | 重跑 `npm run login` |
+
+### 发送端故障：为什么要退避，以及怎么复位
+
+有一类故障**本地查不出来**：`getReplyCapability()` 说"可回复"、`peer.json` 也新鲜，
+但服务端对每次 `sendText` 都回 `prepare failed`。2026-12-03 实测连续失败 27 次，
+通道始终没自己恢复，最后是**用户重新发了一条消息**才复位。
+
+旧行为是每分钟拿着同一个坏上下文去撞一次服务器：日志被 identical 行刷满，
+真正的信号反而被淹了（那次播报静默失败拖了 3 小时才被发现）。现在：
+
+- 连续失败达 `send_fail_threshold`（默认 3）次 → 进入退避，`send_fail_cooldown_sec`
+  （默认 600）秒内不再尝试发送，`/health` 的 `send.degraded` 变 `true`
+- 同一条失败原因只在首次和之后每 10 分钟各记一行日志，并标注已持续多久
+- **用户发来任何消息都会立刻解除退避**（新消息带来新的 `contextToken`，这是唯一的恢复手段），
+  并在 flush 之前解除，所以积压的播报会马上补发
+- 发送一旦成功，退避计数与日志抑制状态全部清零，下次故障立刻记日志
+
+排查时先看这两个硬指标，别只看"能不能回复"：
+
+```bash
+curl -s http://127.0.0.1:8787/health | python3 -c 'import json,sys;print(json.load(sys.stdin)["send"])'
+# {'degraded': False, 'fail_streak': 0, 'last_error': '', 'last_ok_at': '2026-12-03T14:34:52.000Z', ...}
+```
+
+`last_ok_at` 是"上次**真的**发出去是什么时候"——进程内没记录（刚重启过）就退回看
+`sent/` 里最新那份的 mtime，所以它不会因为重启而丢失证据。微信里发「状态」也会显示这一项。
 
 ---
 
@@ -514,11 +559,13 @@ clawbot-bridge/
 ├── bridge/
 │   ├── bot.mjs               常驻桥：HTTP 接口 + 队列 flush + 问答路由
 │   ├── intent.mjs            意图判定：问答 / 跑批 / 打招呼（单独成模块是为了可测）
+│   ├── payload.mjs           HTTP 入队报文解析：钉钉 5 种 msgtype + 原生 + 裸文本
 │   └── login.mjs             扫码登录
 ├── client/
 │   └── push.py               播报客户端（cron/脚本用，零依赖标准库）
 ├── tests/
-│   └── intent.test.mjs       意图判定回归测试（npm test）
+│   ├── intent.test.mjs       意图判定回归测试
+│   └── payload.test.mjs      报文解析回归测试（锁住 "[object Object]" 那个 bug）
 ├── deploy/
 │   ├── install.sh            一键安装（幂等）
 │   └── clawbot-bridge.service  systemd 单元模板

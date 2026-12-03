@@ -11,6 +11,10 @@
   "chunk_size": 1800,
   "send_interval_ms": 600,
 
+  "_发送退避": "有一类故障本地查不出来：getReplyCapability 说可回复，但服务端对每次 sendText 都回 prepare failed。连续失败达阈值就退避，别再拿着同一个坏上下文每分钟撞一次服务器（日志会被刷满，通道也不会自己恢复）。用户发来任何消息都会立刻解除退避——那是唯一的恢复手段。",
+  "send_fail_threshold": 3,
+  "send_fail_cooldown_sec": 600,
+
   "_问答": "以下控制「微信里发消息 → 无头起 agent → 回复」。routes 与 fallback 都留空 = 纯播报桥",
   "agent_bin": "opencode",
   "model": "",

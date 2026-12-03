@@ -21,6 +21,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { greetingRegExp, pickMode } from "./intent.mjs";
+import { parsePushPayload } from "./payload.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = process.env.BRIDGE_ROOT || path.resolve(HERE, "..");
@@ -34,6 +35,21 @@ const BUSY_FILE = path.join(ROOT, "data", "current_job.txt");
 const LOG_FILE = path.join(ROOT, "logs", "bridge.log");
 
 for (const d of [PENDING, SENT, path.dirname(LOG_FILE), STATE_DIR]) fs.mkdirSync(d, { recursive: true });
+
+// 队列文件名 / created_at 的时间戳。
+//
+// 必须和 client/push.py 用**同一套格式和同一个时区**：两个写入方共用 pending/ 这一个目录，
+// 而 flush 是按文件名字典序取前 N 条的。旧实现在 HTTP 入队这条路上用 UTC + 紧凑格式
+// （`20261203084929-*.json`），push.py 用本地时间 + 短横格式（`20261203-221743-*.json`）——
+// 短横 `-`(0x2D) 小于数字(0x30)，所以紧凑格式的文件**永远**排在短横格式后面，
+// 与实际时间无关，队列顺序是错的。统一成 push.py 那套。
+function localStamp(d = new Date()) {
+  // sv-SE 的本地化结果恰好是 "YYYY-MM-DD HH:MM:SS"（零填充、24 小时制），
+  // 比手动拼 getFullYear/getMonth… 少一处出错的地方。
+  const s = d.toLocaleString("sv-SE", { hour12: false });
+  const digits = s.replace(/[^0-9]/g, "").slice(0, 14);
+  return { text: s, dashed: `${digits.slice(0, 8)}-${digits.slice(8, 14)}` };
+}
 
 let CFG = {};
 try {
@@ -116,6 +132,16 @@ function chunkText(s) {
 async function canReply() {
   if (!ACCOUNT) return { ok: false, reason: "no_account" };
   if (!PEER) return { ok: false, reason: "missing_context" };
+  // 发送端已连续失败 → 先退避。本地 getReplyCapability 查不出这类故障（它仍报可回复），
+  // 不退避就是拿着同一个坏上下文每分钟撞一次服务器，日志刷满且通道不会自己恢复。
+  if (sendDegraded()) {
+    return {
+      ok: false,
+      reason: `send_degraded:${lastSendError.slice(0, 80)}`,
+      degraded: true,
+      retryInSec: Math.max(0, Math.round((FAIL_COOLDOWN_MS - (Date.now() - lastSendFailAt)) / 1000)),
+    };
+  }
   try {
     const cap = await client.getReplyCapability(ACCOUNT, PEER);
     return cap.canReply ? { ok: true } : { ok: false, reason: cap.reason };
@@ -127,14 +153,84 @@ async function canReply() {
 async function sendRaw(text) {
   if (!ACCOUNT || !PEER) return false;
   for (const part of chunkText(text)) {
-    const r = await client.sendText(ACCOUNT, PEER, part);
-    if (!r || r.success === false) {
-      log("sendText 失败", JSON.stringify(r));
+    let r;
+    try {
+      r = await client.sendText(ACCOUNT, PEER, part);
+    } catch (e) {
+      noteSendFail(String(e?.message || e));
       return false;
     }
+    if (!r || r.success === false) {
+      noteSendFail(JSON.stringify(r));
+      return false;
+    }
+    sendFailStreak = 0;
+    lastSendOkAt = Date.now();
+    skipLog.clear(); // 通道恢复了，下次故障要立刻记日志，别被冷却吞掉
     await new Promise((res) => setTimeout(res, CFG.send_interval_ms || 600));
   }
   return true;
+}
+
+// 发送健康度：连续失败就退避，别拿着同一个坏上下文每分钟去撞服务器。
+// 2026-12-03 实测：并发 flush 把同一条消息发了两遍之后，服务端连续 27 次回
+// "prepare failed"（本地 getReplyCapability 仍说能回），桥却一直重试，日志刷满、
+// 通道也没自己恢复 —— 最后是用户重新发了一条消息才复位。
+const FAIL_THRESHOLD = CFG.send_fail_threshold || 3;
+const FAIL_COOLDOWN_MS = (CFG.send_fail_cooldown_sec || 600) * 1000;
+let sendFailStreak = 0;
+let lastSendError = "";
+let lastSendFailAt = 0;
+let lastSendOkAt = 0;
+
+function noteSendFail(err) {
+  sendFailStreak++;
+  lastSendError = err;
+  lastSendFailAt = Date.now();
+  log(`sendText 失败（连续第 ${sendFailStreak} 次）：${err}`);
+  if (sendFailStreak === FAIL_THRESHOLD) {
+    log(
+      `发送已连续失败 ${sendFailStreak} 次，退避 ${Math.round(FAIL_COOLDOWN_MS / 60000)} 分钟不再重试。` +
+        `这种失败本地查不出来（getReplyCapability 仍报可回复），通常要**让用户给机器人发一条消息**重新拿上下文。`,
+    );
+  }
+}
+
+function sendDegraded() {
+  return sendFailStreak >= FAIL_THRESHOLD && Date.now() - lastSendFailAt < FAIL_COOLDOWN_MS;
+}
+
+// 「上次真发出去是什么时候」是判断播报是否静默失败的唯一硬指标：
+// getReplyCapability 说「可回复」、但实际一直 prepare failed 的情况真发生过。
+// 进程内没记录（刚重启）就退回看 sent/ 里最新那份的 mtime，别把证据丢了。
+function lastSendOkMs() {
+  if (lastSendOkAt) return lastSendOkAt;
+  try {
+    const newest = fs.readdirSync(SENT).filter((f) => f.endsWith(".json")).sort().pop();
+    if (newest) return fs.statSync(path.join(SENT, newest)).mtimeMs;
+  } catch {}
+  return 0;
+}
+
+// 用户发来消息 = 拿到新上下文，立刻解除退避（这是唯一的恢复手段）
+function resetSendHealth() {
+  if (sendFailStreak) log(`收到用户消息，解除发送退避（此前连续失败 ${sendFailStreak} 次）`);
+  sendFailStreak = 0;
+  lastSendError = "";
+}
+
+// 同一条「发不出去」的原因只在首次和之后每 10 分钟各记一次。
+// flush 每分钟跑一遍，通道断 3 小时就是 180 行一模一样的日志 —— 2026-12-03 那次
+// 播报静默失败之所以拖了 3 小时才发现，部分原因就是真信号被重复行淹了。
+const SKIP_LOG_INTERVAL_MS = 10 * 60 * 1000;
+const skipLog = new Map(); // reason -> { first, last }
+function logSkip(msg, key) {
+  const now = Date.now();
+  const rec = skipLog.get(key) || { first: now, last: 0 };
+  if (rec.last && now - rec.last < SKIP_LOG_INTERVAL_MS) return;
+  const mins = Math.round((now - rec.first) / 60000);
+  skipLog.set(key, { first: rec.first, last: now });
+  log(rec.last ? `${msg}（同一原因已持续 ${mins} 分钟，10 分钟内不再重复）` : msg);
 }
 
 // ------------------------------------------------------------------ 队列 flush
@@ -142,7 +238,7 @@ async function flushQueue(reason) {
   const cap = await canReply();
   const files = fs.readdirSync(PENDING).filter((f) => f.endsWith(".json")).sort();
   if (!cap.ok) {
-    if (files.length) log(`flush 跳过（${cap.reason}），积压 ${files.length} 条`);
+    if (files.length) logSkip(`flush 跳过（${cap.reason}），积压 ${files.length} 条`, cap.reason);
     return { sent: 0, reason: cap.reason };
   }
   let sent = 0;
@@ -294,9 +390,15 @@ async function handleCommand(text) {
     let cur = "空闲";
     try { cur = fs.readFileSync(BUSY_FILE, "utf-8").trim(); } catch {}
     const cap = await canReply();
+    const okMs = lastSendOkMs();
+    const lastOk = okMs
+      ? localStamp(new Date(okMs)).text
+      : "还没成功发过任何一条";
     return (
       `桥接状态\n账户：${ACCOUNT || "未登录"}\n回复上下文：${cap.ok ? "可用" : cap.reason}\n` +
-      `播报队列：待发 ${pend} / 已发 ${sentN}\n互斥锁：${cur}\n可用内存：${Math.round(memAvailableKB() / 1024)} MB`
+      `播报队列：待发 ${pend} / 已发 ${sentN}\n上次成功发送：${lastOk}` +
+      `${cap.degraded ? `\n⚠ 发送退避中（连续失败 ${sendFailStreak} 次），约 ${cap.retryInSec}s 后重试` : ""}\n` +
+      `互斥锁：${cur}\n可用内存：${Math.round(memAvailableKB() / 1024)} MB`
     );
   }
 
@@ -330,6 +432,10 @@ client.on("message", async (msg) => {
   savePeer(msg.from, msg.accountId);
   ACCOUNT = msg.accountId;
   log(`收到消息 from=${msg.from}: ${String(msg.text).slice(0, 80)}`);
+
+  // 用户来消息 = 拿到新的 contextToken，这是发送端故障**唯一的恢复手段**，
+  // 所以必须在 flush 之前解除退避（否则积压的播报还要再等一个冷却周期）。
+  resetSendHealth();
 
   // 收到消息 = 上下文刷新，先把积压的定时播报补发出去
   flushQueue("收到用户消息").catch((e) => log("flush 异常", String(e)));
@@ -435,6 +541,17 @@ const server = http.createServer((req, res) => {
       routes: ROUTES.map((r) => r.label || r.agent),
       fallback: FALLBACK ? FALLBACK.label || FALLBACK.agent : null,
       mem_available_mb: Math.round(memAvailableKB() / 1024),
+      // 发送端健康度：`degraded=true` 意味着桥在退避、播报发不出去，
+      // 而 getReplyCapability 仍会报「可回复」—— 只有这里看得出真相。
+      send: {
+        degraded: sendDegraded(),
+        fail_streak: sendFailStreak,
+        last_error: lastSendError.slice(0, 160),
+        last_ok_at: lastSendOkMs() ? new Date(lastSendOkMs()).toISOString() : null,
+        retry_in_sec: sendDegraded()
+          ? Math.max(0, Math.round((FAIL_COOLDOWN_MS - (Date.now() - lastSendFailAt)) / 1000))
+          : 0,
+      },
     });
   }
 
@@ -449,39 +566,36 @@ const server = http.createServer((req, res) => {
   let raw = "";
   req.on("data", (c) => (raw += c));
   req.on("end", async () => {
-    let doc = {};
-    try { doc = JSON.parse(raw || "{}"); } catch {}
+    // 报文解析在 bridge/payload.mjs（带回归测试）—— 曾经在这里用 `doc.text || ""` 取值，
+    // 钉钉 text 报文的 doc.text 是对象，String() 之后就成了字面量 "[object Object]"
+    // 一路发到微信上，而接口仍回 errcode:0，调用方以为成功了。
+    const { title, text, source, rejected } = parsePushPayload(
+      raw,
+      req.url === "/dingtalk" ? "dingtalk-shim" : "http",
+    );
 
-    // 三种入参形态：
-    //   A) 本桥原生：{title, text, source}
-    //   B) 钉钉自定义机器人 webhook：{msgtype:"markdown", markdown:{title,text}} / {msgtype:"text", text:{content}}
-    //   C) 纯字符串 body（当 text 处理）
-    let title = doc.title || "";
-    let text = typeof doc === "string" ? doc : doc.text || "";
-    if (!text && doc.msgtype === "markdown" && doc.markdown) {
-      title = title || doc.markdown.title || "";
-      text = doc.markdown.text || "";
-    } else if (!text && doc.msgtype === "text" && doc.text) {
-      text = typeof doc.text === "string" ? doc.text : doc.text.content || "";
-    } else if (!text && typeof raw === "string" && raw.trim() && raw.trim()[0] !== "{") {
-      text = raw;
+    if (rejected) {
+      // 明确报错，不要回 errcode:0 假装成功 —— 静默的数据损坏比失败难查得多。
+      // dt_push.py 一类调用方会检查 errcode 并把 errmsg 打到 stderr，这样才看得见。
+      log(`入队被拒（${req.url}）：${rejected}`);
+      return send({ errcode: 400, errmsg: rejected }, 400);
     }
-    const source = doc.source || (req.url === "/dingtalk" ? "dingtalk-shim" : "http");
 
-    if (!String(text).trim()) return send({ errcode: 0, errmsg: "empty ignored" });
-
-    const name =
-      new Date().toISOString().replace(/[-:TZ.]/g, "").slice(0, 14) +
-      "-" + Math.random().toString(16).slice(2, 8) + ".json";
+    // 文件名/created_at 走 localStamp()，与 client/push.py 完全一致（见该函数注释：
+    // 两套命名混在一个目录里会让 flush 的字典序排错）
+    const stamp = localStamp();
+    const name = `${stamp.dashed}-${Math.random().toString(16).slice(2, 8)}.json`;
+    const maxText = CFG.max_text || 3800;
+    const body = text.length > maxText ? `${text.slice(0, maxText)}\n…（正文过长已截断，完整版见服务器日志）` : text;
     fs.writeFileSync(
       path.join(PENDING, name),
       JSON.stringify(
         {
           id: name,
-          created_at: new Date().toISOString().replace("T", " ").slice(0, 19),
+          created_at: stamp.text,
           source,
           title: String(title).slice(0, 120),
-          text: String(text).slice(0, CFG.max_text || 3800),
+          text: body,
         },
         null,
         2,
