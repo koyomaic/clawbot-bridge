@@ -20,8 +20,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { greetingRegExp, pickMode } from "./intent.mjs";
+import { greetingRegExp, pickMode, pickRoutes } from "./intent.mjs";
 import { parsePushPayload } from "./payload.mjs";
+import { checkThrottle, neverThrottleRegExp } from "./throttle.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = process.env.BRIDGE_ROOT || path.resolve(HERE, "..");
@@ -76,6 +77,20 @@ const CHAT_TIMEOUT = CFG.chat_timeout || 900;
 // （本机 1.6GB 物理 + 4GB swap，常态可用就只有 300~500MB，350MB 的旧阈值几乎必然误拦）
 const MIN_MEM_KB = CFG.min_mem_kb || 120000;
 const LOCK_FILE = CFG.lock_file || path.join(ROOT, "data", "job.lock");
+
+// 播报节流（bridge/throttle.mjs，带回归测试）。默认 0 = 关闭 —— 公开仓不默认
+// 改变别人的投递行为，本机部署在 channel/config.json 里开 throttle_sec。
+// 豁免正则写坏不致命：退回默认豁免表，进程照常起。
+const THROTTLE_MS = (CFG.throttle_sec ?? 0) * 1000;
+let THROTTLE_NEVER;
+try {
+  THROTTLE_NEVER = neverThrottleRegExp(CFG.throttle_never);
+} catch (e) {
+  console.error(`[bridge] config.throttle_never 编译失败（${e.message}），改用默认豁免表`);
+  THROTTLE_NEVER = neverThrottleRegExp();
+}
+const throttleSeen = new Map(); // fingerprint -> { at, suppressed }
+let throttledTotal = 0;
 
 // ------------------------------------------------------------------ 日志
 function log(...args) {
@@ -271,25 +286,14 @@ function memAvailableKB() {
   }
 }
 
-function pickRoute(text) {
-  const t = String(text || "").toLowerCase();
-  for (const r of ROUTES) {
-    if ((r.match || []).some((k) => t.includes(String(k).toLowerCase()))) return r;
-  }
-  // 没命中关键词 → 交给兜底助手，**不拒答**。
-  //
-  // 2026-12-03 的教训不是「不该兜底」，而是「兜底目标选错了」：早期版本把认不出的消息
-  // 甩给某个业务研判 agent，结果一句「hi」拉起一次完整跑批——白烧 token、占住互斥锁、
-  // 还触发了业务侧未授权的写操作。正确解法是兜底给一个与业务仓无关的通用助手：
-  // 它照样什么都能答、能动，但不会污染业务数据。
-  return FALLBACK;
-}
-
 const GREETING = greetingRegExp(CFG.greeting_pattern);
 
 let busy = false;
 // 问答串行队列：兜底会接住所有消息，所以并发提问是常态 —— 排队处理，而不是回「稍后再问」
 const chatQueue = [];
+// 「不支持语音/表情」这句提示的最近一次发出时刻：10 分钟内不重复，
+// 免得用户连发表情，提示本身变成新的刷屏
+let lastNontextAckAt = 0;
 
 // 「问答」与「跑批」是两件事，必须分开：
 // 研判类 agent 的系统提示词本身就是日度 SOP，给它 --auto + 全权限后，一句随口的提问
@@ -428,17 +432,41 @@ async function handleCommand(text) {
 
 // ------------------------------------------------------------------ 消息入口
 client.on("message", async (msg) => {
-  if (!msg || !msg.text) return;
-  savePeer(msg.from, msg.accountId);
-  ACCOUNT = msg.accountId;
-  log(`收到消息 from=${msg.from}: ${String(msg.text).slice(0, 80)}`);
+  if (!msg) return;
+  // 上下文刷新必须放在 msg.text 判断**之前**（2026-12-04 设计修正）：
+  // 旧版第一行 `if (!msg || !msg.text) return;` 意味着一条语音/表情不但零回复，
+  // 还不触发 savePeer / 退避解除 / 积压补发 —— 哪天「保活消息」发的是语音，
+  // 当天全部播报就跟着陪葬，且没有任何提示。非文本消息照样携带新的 contextToken。
+  if (msg.from) savePeer(msg.from, msg.accountId);
+  if (msg.accountId) ACCOUNT = msg.accountId;
+  const isText = Boolean(msg.text);
 
-  // 用户来消息 = 拿到新的 contextToken，这是发送端故障**唯一的恢复手段**，
+  if (isText) {
+    log(`收到消息 from=${msg.from}: ${String(msg.text).slice(0, 80)}`);
+  } else {
+    log(
+      `收到非文本消息 from=${msg.from}（type=${String(msg.type || msg.msgType || "?")}）：` +
+        "上下文已刷新；本桥只支持文字",
+    );
+  }
+
+  // 用户来消息（哪怕读不了内容）= 拿到新的 contextToken，这是发送端故障**唯一的恢复手段**，
   // 所以必须在 flush 之前解除退避（否则积压的播报还要再等一个冷却周期）。
   resetSendHealth();
 
   // 收到消息 = 上下文刷新，先把积压的定时播报补发出去
-  flushQueue("收到用户消息").catch((e) => log("flush 异常", String(e)));
+  flushQueue(isText ? "收到用户消息" : "收到非文本消息").catch((e) => log("flush 异常", String(e)));
+
+  if (!isText) {
+    if (Date.now() - lastNontextAckAt > 10 * 60 * 1000) {
+      lastNontextAckAt = Date.now();
+      await sendRaw(
+        CFG.nontext_reply ||
+          "收到——语音/表情我读不了，只支持文字消息。发「帮助」看可用指令与关键词。",
+      );
+    }
+    return;
+  }
 
   const cmd = await handleCommand(msg.text);
   if (cmd) {
@@ -446,8 +474,10 @@ client.on("message", async (msg) => {
     return;
   }
 
-  const route = pickRoute(msg.text);
-  if (!route) {
+  // 多品种一句话 → 命中几条路由就串行跑几条（intent.mjs pickRoutes，带回归测试）。
+  // 回复各自带路由标签（pumpChat 里用 route.label 前缀），用户分得清哪句是谁说的。
+  const routes = pickRoutes(msg.text, ROUTES, FALLBACK);
+  if (!routes.length) {
     // 只有「既没命中关键词、又没配 fallback」才会走到这里。
     // 配了 fallback 就永远有兜底，不会拒答。
     log("无路由且未配置 fallback，回退提示");
@@ -458,11 +488,14 @@ client.on("message", async (msg) => {
     return;
   }
   // 排队，不拒答：内存不足、锁被占用都只是「会慢」，不构成拒绝回答的理由
-  const isFallback = route === FALLBACK;
+  const isFallback = routes.length === 1 && routes[0] === FALLBACK;
   // 默认问答模式；只有用户明确说要跑（命中 run_pattern）才拉起完整跑批
   const mode = pickMode(msg.text, { isFallback, runPattern: CFG.run_pattern });
   const wantsRun = mode === "run";
-  chatQueue.push({ route, text: String(msg.text), mode });
+  const multi = routes.length > 1;
+  for (const route of routes) {
+    chatQueue.push({ route, text: String(msg.text), mode });
+  }
   const pos = chatQueue.length;
   const mem = memAvailableKB();
   const holder = lockHolder();
@@ -470,14 +503,15 @@ client.on("message", async (msg) => {
   if (pos > 1) notes.push(`前面还有 ${pos - 1} 条在处理`);
   if (mem < MIN_MEM_KB) notes.push(`本机可用内存只剩 ${Math.round(mem / 1024)}MB，会偏慢`);
   if (holder) notes.push(`定时跑批「${holder}」占着互斥锁，要排队等它`);
+  const names = routes.map((r) => r.label || r.agent).join(" + ");
   const what = isFallback
     ? "处理中"
     : wantsRun
       ? "完整跑批中（按 SOP 执行、会写仓库产出，约 10~30 分钟）"
       : "问答中（转给该仓 agent，只读现有产出，不跑批不改台账，通常 1~3 分钟）";
-  log(`路由 → ${route.label || route.agent}（${mode}）：${String(msg.text).slice(0, 60)}`);
+  log(`路由 → ${names}（${mode}${multi ? " ×" + routes.length : ""}）：${String(msg.text).slice(0, 60)}`);
   await sendRaw(
-    `收到 → ${route.label || route.agent} ${what}，跑完直接回你。` +
+    `收到 → ${names} ${what}${multi ? `，共 ${routes.length} 仓排队串行` : ""}，跑完${multi ? "分仓逐个" : "直接"}回你。` +
       (notes.length ? `\n（${notes.join("；")}）` : "") +
       (!isFallback && !wantsRun ? "\n需要完整跑批请明说，例如「FG 重跑一遍夜盘」。" : ""),
   );
@@ -552,6 +586,12 @@ const server = http.createServer((req, res) => {
           ? Math.max(0, Math.round((FAIL_COOLDOWN_MS - (Date.now() - lastSendFailAt)) / 1000))
           : 0,
       },
+      // 节流状态：cooldown_sec=0 即关闭；suppressed_total 是本次进程启动以来
+      // 有意压掉的重复播报条数（节流是否在干活，只有这里看得出累计值）
+      throttle: {
+        cooldown_sec: Math.round(THROTTLE_MS / 1000),
+        suppressed_total: throttledTotal,
+      },
     });
   }
 
@@ -579,6 +619,31 @@ const server = http.createServer((req, res) => {
       // dt_push.py 一类调用方会检查 errcode 并把 errmsg 打到 stderr，这样才看得见。
       log(`入队被拒（${req.url}）：${rejected}`);
       return send({ errcode: 400, errmsg: rejected }, 400);
+    }
+
+    // 播报节流（bridge/throttle.mjs）：同一指纹在冷却窗内只入队一条。
+    // 注意 errcode 仍是 0 —— 这不是失败，是**有意的丢弃**，且在响应里如实标注
+    // throttled:true，调用方想知道就能知道。真正的失败（上面的 rejected）永远是 400。
+    const th = checkThrottle(title, text, throttleSeen, {
+      cooldownMs: THROTTLE_MS,
+      never: THROTTLE_NEVER,
+    });
+    if (th.throttled) {
+      throttledTotal++;
+      log(
+        `节流 ${source}：指纹（${th.fingerprint.slice(0, 50)}…）冷却窗内重复，本条不入队` +
+          `（窗口内已压掉 ${th.suppressed} 条，累计 ${throttledTotal} 条）`,
+      );
+      return send({
+        errcode: 0,
+        errmsg: "throttled",
+        throttled: true,
+        suppressed_in_window: th.suppressed,
+        retry_in_sec: th.retryInSec,
+      });
+    }
+    if (th.suppressed > 0) {
+      log(`放行 ${source}：指纹冷却窗已过（上个窗口压掉 ${th.suppressed} 条重复）`);
     }
 
     // 文件名/created_at 走 localStamp()，与 client/push.py 完全一致（见该函数注释：

@@ -8,7 +8,7 @@
     "start": "node bridge/bot.mjs",
     "login": "node bridge/login.mjs",
     "push": "python3 client/push.py",
-    "test": "node tests/intent.test.mjs && node tests/payload.test.mjs"
+    "test": "node tests/intent.test.mjs && node tests/payload.test.mjs && node tests/throttle.test.mjs"
   },
   "dependencies": {
     "qrcode-terminal": "^0.12.0",

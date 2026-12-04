@@ -47,3 +47,35 @@ export function pickMode(text, opts = {}) {
 export function isGreeting(text, customPattern) {
   return greetingRegExp(customPattern).test(String(text ?? "").trim());
 }
+
+/**
+ * 一条消息命中**所有**匹配的路由（不只第一个）。
+ *
+ * 起因（2026-12-04 实测）：「下午怎么看？甲醇和玻璃」这类一句话问多个品种的，
+ * 旧 pickRoute 只取首个命中（FG），MA 那半边全看 FG agent 是否碰巧跨仓去读 ——
+ * 同一类问题两种回答质量。现在命中几条就串行跑几条，回复天然带各自路由标签。
+ *
+ * 2026-12-03 的教训也适用在这里：没命中任何关键词时交给 fallback，**不拒答**。
+ * 早期版本把认不出的消息甩给业务 agent，一句「hi」拉起一次完整跑批——白烧
+ * token、占锁、还触发未授权写操作。正确解法是兜底给与业务仓无关的通用助手。
+ *
+ * @param {string} text 用户消息
+ * @param {Array<{match?: string[], repo?: string, label?: string, agent?: string}>} routes
+ * @param {object|null} fallback 兜底路由（一条都没命中时返回 [fallback]）
+ * @returns {Array} 命中的路由（按配置顺序；同 repo 只保留首个，防两条关键词命中同一仓跑两遍）
+ */
+export function pickRoutes(text, routes, fallback) {
+  const t = String(text || "").toLowerCase();
+  const hits = (routes || []).filter((r) =>
+    (r.match || []).some((k) => t.includes(String(k).toLowerCase())),
+  );
+  const seenRepo = new Set();
+  const uniq = hits.filter((r) => {
+    const key = r.repo || r.label || r.agent;
+    if (seenRepo.has(key)) return false;
+    seenRepo.add(key);
+    return true;
+  });
+  if (uniq.length) return uniq;
+  return fallback ? [fallback] : [];
+}

@@ -6,7 +6,7 @@
 //   · 改成「认不出就回帮助」又变成对用户拒答（另一个方向的错）
 // 现在的口径是：默认问答（只读），明确说要跑才跑批；判不准时**宁可当问答**。
 import assert from "node:assert/strict";
-import { pickMode, isGreeting, runIntentRegExp } from "../bridge/intent.mjs";
+import { pickMode, isGreeting, pickRoutes, runIntentRegExp } from "../bridge/intent.mjs";
 
 // 应该判定为「跑批」的说法
 const RUN = [
@@ -76,6 +76,51 @@ for (const t of ["早上的卡怎么看", "hi 帮我跑一遍", "测试一下重
 console.log("== 正则可编译（防止配置里写坏 run_pattern 直接崩进程）==");
 assert.ok(runIntentRegExp("(a|b)") instanceof RegExp);
 assert.throws(() => runIntentRegExp("(未闭合"), SyntaxError);
+
+// ------------------------------------------------------------------ 多路由命中
+// 起因（2026-12-04）：「下午怎么看？甲醇和玻璃」只路由到首个命中（FG），
+// MA 半边全看 FG agent 是否碰巧跨仓去读。现在命中几条就串行跑几条。
+const ROUTES = [
+  { label: "创世体系", match: ["genesis", "进化", "rsi", "glass", "玻璃研究员"], repo: "/rsi" },
+  { label: "FG 玻璃", match: ["fg", "玻璃", "沙河", "纯碱"], repo: "/fg" },
+  { label: "MA 甲醇", match: ["ma", "甲醇", "mto", "pp"], repo: "/ma" },
+];
+const FALLBACK = { label: "兜底助手", repo: "/sched", agent: "assistant" };
+const labels = (arr) => arr.map((r) => r.label).join(",");
+
+console.log("== 多品种一句话 → 命中几条走几条 ==");
+check(
+  "甲醇和玻璃 → FG+MA",
+  labels(pickRoutes("下午怎么看？甲醇和玻璃", ROUTES, FALLBACK)),
+  "FG 玻璃,MA 甲醇",
+);
+check("MA 和 FG（英文）→ 两条", labels(pickRoutes("MA 和 FG 现在怎么看", ROUTES, FALLBACK)), "FG 玻璃,MA 甲醇");
+check(
+  "玻璃有信号吗 → 单条",
+  labels(pickRoutes("玻璃有信号吗", ROUTES, FALLBACK)),
+  "FG 玻璃",
+);
+check("甲醇今天怎么看 → 单条", labels(pickRoutes("甲醇今天怎么看", ROUTES, FALLBACK)), "MA 甲醇");
+check("rsi 跑得怎么样 → 单条", labels(pickRoutes("rsi 跑得怎么样", ROUTES, FALLBACK)), "创世体系");
+
+console.log("== 没命中 → 兜底，绝不拒答 ==");
+check("服务器状态 → 兜底", labels(pickRoutes("服务器现在什么状态", ROUTES, FALLBACK)), "兜底助手");
+check("闲聊 → 兜底", labels(pickRoutes("在吗", ROUTES, FALLBACK)), "兜底助手");
+check("无 fallback 时 → 空（回 unrouted 提示）", pickRoutes("随便说点啥", ROUTES, null).length, 0);
+
+console.log("== 同 repo 去重（两条关键词命中同一仓只跑一遍） ==");
+{
+  const dup = [
+    { label: "A口", match: ["玻璃"], repo: "/fg" },
+    { label: "B口", match: ["纯碱"], repo: "/fg" },
+  ];
+  check("玻璃纯碱 → 只 1 条", pickRoutes("玻璃和纯碱哪个强", dup, FALLBACK).length, 1);
+}
+
+console.log("== 空输入与大小写 ==");
+check("空串 → 兜底", labels(pickRoutes("", ROUTES, FALLBACK)), "兜底助手");
+check("大写 FG → 命中", labels(pickRoutes("FG 呢", ROUTES, FALLBACK)), "FG 玻璃");
+check("routes 空 + 无 fallback", pickRoutes("hi", [], null).length, 0);
 
 console.log(failures === 0 ? "\n✅ 全部通过" : `\n❌ ${failures} 条不符`);
 process.exit(failures === 0 ? 0 : 1);
