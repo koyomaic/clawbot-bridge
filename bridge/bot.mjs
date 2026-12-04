@@ -249,31 +249,48 @@ function logSkip(msg, key) {
 }
 
 // ------------------------------------------------------------------ 队列 flush
+// flush 互斥：入队后 POST 触发一次 flush、/notify 触发一次、60s 定时器再来一次 ——
+// 并发进入时各自 readdir 到同一批文件，同一条消息**发两遍**，后到的 rename 还会 ENOENT
+// （2026-12-03 首次踩到，2026-12-04 复现并修复）。进行中就别再进第二个。
+let flushing = false;
 async function flushQueue(reason) {
-  const cap = await canReply();
-  const files = fs.readdirSync(PENDING).filter((f) => f.endsWith(".json")).sort();
-  if (!cap.ok) {
-    if (files.length) logSkip(`flush 跳过（${cap.reason}），积压 ${files.length} 条`, cap.reason);
-    return { sent: 0, reason: cap.reason };
-  }
-  let sent = 0;
-  for (const f of files.slice(0, FLUSH_BATCH)) {
-    const fp = path.join(PENDING, f);
-    let doc;
-    try {
-      doc = JSON.parse(fs.readFileSync(fp, "utf-8"));
-    } catch {
-      fs.renameSync(fp, path.join(SENT, f)); // 坏文件直接归档，别卡住队列
-      continue;
+  if (flushing) return { sent: 0, reason: "flush-in-progress" };
+  flushing = true;
+  try {
+    const cap = await canReply();
+    const files = fs.readdirSync(PENDING).filter((f) => f.endsWith(".json")).sort();
+    if (!cap.ok) {
+      if (files.length) logSkip(`flush 跳过（${cap.reason}），积压 ${files.length} 条`, cap.reason);
+      return { sent: 0, reason: cap.reason };
     }
-    const body = `${doc.title ? `【${doc.title}】\n` : ""}${doc.text}`;
-    if (!(await sendRaw(body))) break;
-    fs.renameSync(fp, path.join(SENT, f));
-    sent++;
-    log(`flush 已发 ${f}（${doc.source || "-"}）`);
+    let sent = 0;
+    for (const f of files.slice(0, FLUSH_BATCH)) {
+      const fp = path.join(PENDING, f);
+      let doc;
+      try {
+        doc = JSON.parse(fs.readFileSync(fp, "utf-8"));
+      } catch {
+        fs.renameSync(fp, path.join(SENT, f)); // 坏文件直接归档，别卡住队列
+        continue;
+      }
+      const body = `${doc.title ? `【${doc.title}】\n` : ""}${doc.text}`;
+      if (!(await sendRaw(body))) break;
+      try {
+        fs.renameSync(fp, path.join(SENT, f));
+      } catch (e) {
+        // 源文件没了 = 已被并发路径发走归档（互斥下不应发生，兜底）：
+        // 记一笔继续，别让一条异常卡死整批积压
+        log(`flush rename 失败 ${f}：${e.code || e.message}`);
+        continue;
+      }
+      sent++;
+      log(`flush 已发 ${f}（${doc.source || "-"}）`);
+    }
+    if (sent) log(`flush 完成 ${sent} 条（触发：${reason}）`);
+    return { sent };
+  } finally {
+    flushing = false;
   }
-  if (sent) log(`flush 完成 ${sent} 条（触发：${reason}）`);
-  return { sent };
 }
 
 // ------------------------------------------------------------------ agent 问答（可选）
