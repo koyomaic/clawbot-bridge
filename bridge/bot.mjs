@@ -20,7 +20,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { greetingRegExp, pickMode, pickRoutes } from "./intent.mjs";
+import { greetingRegExp, pickMode, pickRoutes, scopeInstruction } from "./intent.mjs";
 import { parsePushPayload } from "./payload.mjs";
 import { checkThrottle, neverThrottleRegExp } from "./throttle.mjs";
 
@@ -372,7 +372,7 @@ const FALLBACK_SUFFIX =
   CFG.fallback_suffix ||
   "要求：中文；结论给人话 + 裸数字；你实际做了什么动作（改了哪个文件、跑了什么命令、提交了什么）要交代清楚；查不到或跑失败照实说并给出试过的路径，不要编造；默认 800 字以内（微信聊天，别贴长表格/代码块）。\n";
 
-function runAgent(route, userText, mode = "chat") {
+function runAgent(route, userText, mode = "chat", scope = null) {
   return new Promise((resolve) => {
     const promptFile = path.join("/tmp", `clawbot-prompt-${Date.now()}-${Math.random().toString(16).slice(2, 8)}.md`);
     // 兜底助手不受「问答/跑批」区分约束（用户裁定：兜底全权限、啥也不禁）；
@@ -388,9 +388,12 @@ function runAgent(route, userText, mode = "chat") {
       (mode === "run" ? route.run_timeout || CFG.run_timeout : route.chat_timeout) ||
       (mode === "run" ? 2700 : CHAT_TIMEOUT);
     const model = route.model || CFG.model;
+    // scope：多路由扇出时的分仓说明（intent.mjs scopeInstruction，带测试）。
+    // 放在用户消息**前面**——它是「答什么/不答什么」的先决约束，比消息本身优先。
+    const scopeBlock = scope ? `${scope}\n\n` : "";
     fs.writeFileSync(
       promptFile,
-      (CFG.prompt_prefix || "用户在即时通讯里问：\n\n") + userText + "\n\n" + suffix,
+      (CFG.prompt_prefix || "用户在即时通讯里问：\n\n") + scopeBlock + userText + "\n\n" + suffix,
     );
     const title = mode === "run" ? `${route.label || "chat"}·跑批` : route.label || "chat";
     const inner =
@@ -552,7 +555,16 @@ client.on("message", async (msg) => {
   const wantsRun = mode === "run";
   const multi = routes.length > 1;
   for (const route of routes) {
-    chatQueue.push({ route, text: String(msg.text), mode });
+    // 多路由扇出：每个 agent 只答自己那仓（scopeInstruction 见 intent.mjs）——
+    // 实测各仓 agent 的工具腿都能查全市场行情，不限定就会两边都答双仓，
+    // 用户收到一半重复内容
+    const scope = multi
+      ? scopeInstruction(
+          route.label || route.agent,
+          routes.filter((r) => r !== route).map((r) => r.label || r.agent),
+        )
+      : null;
+    chatQueue.push({ route, text: String(msg.text), mode, scope });
   }
   const pos = chatQueue.length;
   const mem = memAvailableKB();
@@ -614,10 +626,10 @@ async function pumpChat() {
 }
 
 async function handleChat(item) {
-  const { route, text } = item;
+  const { route, text, scope } = item;
   const t0 = Date.now();
   try {
-    const { code, out } = await runAgent(route, text, item.mode);
+    const { code, out } = await runAgent(route, text, item.mode, scope);
     const secs = Math.round((Date.now() - t0) / 1000);
     const body = (out || "").trim();
     const tag = route.label || route.agent;

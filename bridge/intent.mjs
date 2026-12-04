@@ -49,6 +49,30 @@ export function isGreeting(text, customPattern) {
 }
 
 /**
+ * 多路由扇出时的「分仓说明」：每个 agent 只答自己负责的仓。
+ *
+ * 起因（2026-12-04 实测）：「甲醇和玻璃总结下今天」扇出给 FG + MA 两个 agent 后，
+ * **两边都把两个品种答了一遍**（各仓 agent 的工具腿都能实时查全市场行情，
+ * 不只读本仓产出）——用户收到 4 节、一半是重复。路由分发解决的是「谁答」，
+ * 这段指令解决的是「谁**不**答」。
+ *
+ * @param {string} mine 本路由的标签（如 "FG 玻璃"）
+ * @param {string[]} others 其余命中路由的标签
+ * @returns {string} 拼进 prompt 的说明段；单路由（others 为空）返回空串
+ */
+export function scopeInstruction(mine, others) {
+  const rest = (others || []).filter(Boolean);
+  if (!mine || !rest.length) return "";
+  return (
+    `【分仓说明】用户这条消息命中多个品种，已并行分发给 ${rest.length + 1} 个 agent 分仓回答。\n` +
+    `你负责「${mine}」；${rest.map((o) => `「${o}」`).join("、")} 由其他 agent 同时回答。\n` +
+    `你只回答 ${mine} 相关部分；消息里涉及其他品种的内容一律不答：不要替其他品种总结，` +
+    `不要给出其他品种的行情、数据或研判，也不要解释「数据不在本仓」——直接略过，` +
+    `用户会另行收到其他仓的专门回复。`
+  );
+}
+
+/**
  * 一条消息命中**所有**匹配的路由（不只第一个）。
  *
  * 起因（2026-12-04 实测）：「下午怎么看？甲醇和玻璃」这类一句话问多个品种的，

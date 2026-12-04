@@ -6,7 +6,7 @@
 //   · 改成「认不出就回帮助」又变成对用户拒答（另一个方向的错）
 // 现在的口径是：默认问答（只读），明确说要跑才跑批；判不准时**宁可当问答**。
 import assert from "node:assert/strict";
-import { pickMode, isGreeting, pickRoutes, runIntentRegExp } from "../bridge/intent.mjs";
+import { pickMode, isGreeting, pickRoutes, scopeInstruction, runIntentRegExp } from "../bridge/intent.mjs";
 
 // 应该判定为「跑批」的说法
 const RUN = [
@@ -121,6 +121,20 @@ console.log("== 空输入与大小写 ==");
 check("空串 → 兜底", labels(pickRoutes("", ROUTES, FALLBACK)), "兜底助手");
 check("大写 FG → 命中", labels(pickRoutes("FG 呢", ROUTES, FALLBACK)), "FG 玻璃");
 check("routes 空 + 无 fallback", pickRoutes("hi", [], null).length, 0);
+
+console.log("== 分仓说明：多路由扇出时各答各仓 ==");
+{
+  const s = scopeInstruction("FG 玻璃", ["MA 甲醇"]);
+  check("单路由 → 空串（不注入）", scopeInstruction("FG 玻璃", []), "");
+  check("无 mine → 空串", scopeInstruction("", ["MA 甲醇"]), "");
+  check("含本仓名", s.includes("你负责「FG 玻璃」"), true);
+  check("含他仓名（并行方可见）", s.includes("「MA 甲醇」"), true);
+  check("明确禁止答其他仓", s.includes("一律不答"), true);
+  check("禁止解释数据不在本仓", s.includes("数据不在本仓"), true);
+  const s3 = scopeInstruction("MA 甲醇", ["FG 玻璃", "创世体系"]);
+  check("三仓时说明并列两个他仓", s3.includes("「FG 玻璃」") && s3.includes("「创世体系」"), true);
+  check("三仓时声明并行分发数", s3.includes("3 个 agent"), true);
+}
 
 console.log(failures === 0 ? "\n✅ 全部通过" : `\n❌ ${failures} 条不符`);
 process.exit(failures === 0 ? 0 : 1);
