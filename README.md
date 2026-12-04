@@ -400,6 +400,9 @@ flock -w 600 <lock_file> /bin/bash -c \
   桥问答与 cron 跑批共用同一套槽文件（跑批侧用同样的 flock 槽语义，见 `bridge/slot-run.sh`
   的头部注释）。跑批占满所有槽时，问答排队等空位（`lock_wait_sec`，默认 600s），
   等不到回「超时被杀」而不是拒答。**小内存机器从 1 路放开到 N 路前，先确认 swap 够用**
+- 问答队列**可并行**（`chat_concurrency`，默认 = `lock_slots`）：一条消息命中多路由
+  （「甲醇和玻璃」）时几仓同时跑、各自带标签回复；并发提问同理。
+  想回到一次一条的旧行为，设 `chat_concurrency: 1`
 - 可用内存低于 `min_mem_kb` 时**只提示不拒绝**；小内存机器建议先加 swap（见下文）
 - 用户消息内容会拼进 prompt：**这等于给了微信对端一个执行你 agent 的入口**。
   只有你自己的微信能发消息给这个机器人，但风险仍然实在：
@@ -434,6 +437,7 @@ flock -w 600 <lock_file> /bin/bash -c \
 | `fallback_suffix` | 内置（无 git 限制） | 只给 `fallback` 用的后缀；兜底助手通常要有动手权限 |
 | `lock_file` | `$BRIDGE_ROOT/data/job.lock` | `lock_slots=1` 时为互斥锁文件路径，**与你的 cron 用同一个**才能互斥；`lock_slots>1` 时为槽文件**目录** |
 | `lock_slots` | `1` | 并发槽数。>1 时与 cron 跑批共用 `locks/slot-N.lock`，几路并发互相可见；跑批占满时问答排队等空槽 |
+| `chat_concurrency` | `= lock_slots` | 问答队列内部最多几路并行（多路由一条消息、并发提问）；1 = 一次一条 |
 | `lock_wait_sec` | `600` | 等互斥锁时长；定时跑批可能十几分钟，等它比直接失败好 |
 | `min_mem_kb` | `120000` | 低于此可用内存只在回复里提示「会偏慢」，**不拒绝回答** |
 | `reply_tail` | `3000` | 回复取输出末尾多少字 |

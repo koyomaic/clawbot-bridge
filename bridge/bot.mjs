@@ -324,8 +324,13 @@ function memAvailableKB() {
 
 const GREETING = greetingRegExp(CFG.greeting_pattern);
 
-let busy = false;
-// 问答串行队列：兜底会接住所有消息，所以并发提问是常态 —— 排队处理，而不是回「稍后再问」
+let busy = 0;
+// 问答并发：一条消息命中多路由（「甲醇和玻璃」）或多条提问排队时，
+// 最多同时跑几路 agent 会话。默认 = 并发槽数（每路各占一个槽，与 cron 跑批
+// 互相可见）；chat_concurrency 可单独压小。2026-12-04 之前是全局串行时代的
+// 一次一条 —— 3 路槽上线后没有理由让一条消息里的两仓还先后等。
+const CHAT_CONCURRENCY = Math.max(1, Number(CFG.chat_concurrency) || LOCK_SLOTS);
+// 问答队列：兜底会接住所有消息，所以并发提问是常态 —— 排队处理，而不是回「稍后再问」
 const chatQueue = [];
 // 「不支持语音/表情」这句提示的最近一次发出时刻：10 分钟内不重复，
 // 免得用户连发表情，提示本身变成新的刷屏
@@ -562,9 +567,10 @@ client.on("message", async (msg) => {
     : wantsRun
       ? "完整跑批中（按 SOP 执行、会写仓库产出，约 10~30 分钟）"
       : "问答中（转给该仓 agent，只读现有产出，不跑批不改台账，通常 1~3 分钟）";
+  const parallel = multi && CHAT_CONCURRENCY > 1;
   log(`路由 → ${names}（${mode}${multi ? " ×" + routes.length : ""}）：${String(msg.text).slice(0, 60)}`);
   await sendRaw(
-    `收到 → ${names} ${what}${multi ? `，共 ${routes.length} 仓排队串行` : ""}，跑完${multi ? "分仓逐个" : "直接"}回你。` +
+    `收到 → ${names} ${what}${multi ? `，${parallel ? `${routes.length} 仓并行处理` : `${routes.length} 仓排队串行`}` : ""}，跑完${multi ? "分仓逐个" : "直接"}回你。` +
       (notes.length ? `\n（${notes.join("；")}）` : "") +
       (!isFallback && !wantsRun ? "\n需要完整跑批请明说，例如「FG 重跑一遍夜盘」。" : ""),
   );
@@ -591,16 +597,27 @@ function lockHolders() {
   return out;
 }
 
-// 串行处理问答队列：一条跑完再跑下一条（本机内存小，且与定时跑批共用一把锁）
+// 问答队列泵：并发窗口内（CHAT_CONCURRENCY）能跑就跑，跑完一个补一个。
+// 每路回复自带路由标签（【FG 玻璃】…），并行时交错的回复用户也分得清是谁说的。
 async function pumpChat() {
-  if (busy) return;
-  const item = chatQueue.shift();
-  if (!item) return;
+  while (busy < CHAT_CONCURRENCY && chatQueue.length) {
+    const item = chatQueue.shift();
+    busy++;
+    handleChat(item)
+      .catch((e) => log("pumpChat 异常", String(e)))
+      .finally(() => {
+        busy--;
+        flushQueue("问答结束").catch(() => {});
+        pumpChat().catch((e) => log("pumpChat 异常", String(e)));
+      });
+  }
+}
+
+async function handleChat(item) {
   const { route, text } = item;
-  busy = true;
   const t0 = Date.now();
   try {
-    const { code, out } = await runAgent(route, text);
+    const { code, out } = await runAgent(route, text, item.mode);
     const secs = Math.round((Date.now() - t0) / 1000);
     const body = (out || "").trim();
     const tag = route.label || route.agent;
@@ -613,11 +630,7 @@ async function pumpChat() {
     }
   } catch (e) {
     await sendRaw(`${route.label || route.agent} 处理异常：${String(e?.message || e)}`);
-  } finally {
-    busy = false;
   }
-  flushQueue("问答结束").catch(() => {});
-  if (chatQueue.length) pumpChat().catch((e) => log("pumpChat 异常", String(e)));
 }
 
 client.on("error", (err, accountId) => log("client error", accountId || "", String(err?.message || err)));
