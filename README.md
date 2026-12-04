@@ -396,7 +396,10 @@ flock -w 600 <lock_file> /bin/bash -c \
 - flush 有**互斥**：入队后的即时 flush、`/notify`、60 秒定时器三处都会触发，并发进入会
   把同一条消息**发两遍**再抛一个 rename ENOENT（实测过两次）—— 正在 flush 时后来的直接返回
 - 问答之间**串行排队**（`chatQueue`），一条跑完再跑下一条；提问时告诉你前面还有几条
-- 问答与 cron 跑批共用 `lock_file`，等锁默认 600 秒（跑批通常十几分钟，等它比失败好）
+- **并发槽**（`lock_slots`，默认 1）：>1 时 `lock_file` 指向槽目录（`locks/slot-N.lock`），
+  桥问答与 cron 跑批共用同一套槽文件（跑批侧用同样的 flock 槽语义，见 `bridge/slot-run.sh`
+  的头部注释）。跑批占满所有槽时，问答排队等空位（`lock_wait_sec`，默认 600s），
+  等不到回「超时被杀」而不是拒答。**小内存机器从 1 路放开到 N 路前，先确认 swap 够用**
 - 可用内存低于 `min_mem_kb` 时**只提示不拒绝**；小内存机器建议先加 swap（见下文）
 - 用户消息内容会拼进 prompt：**这等于给了微信对端一个执行你 agent 的入口**。
   只有你自己的微信能发消息给这个机器人，但风险仍然实在：
@@ -429,7 +432,8 @@ flock -w 600 <lock_file> /bin/bash -c \
 | `chat_suffix` | 内置（只读、禁写台账、禁跑 SOP） | 问答模式追加到 prompt 末尾的约束 |
 | `run_suffix` | 内置（按 SOP 跑，但不 git commit/push） | 跑批模式追加的约束 |
 | `fallback_suffix` | 内置（无 git 限制） | 只给 `fallback` 用的后缀；兜底助手通常要有动手权限 |
-| `lock_file` | `$BRIDGE_ROOT/data/job.lock` | 互斥锁路径，**与你的 cron 用同一个**才能互斥 |
+| `lock_file` | `$BRIDGE_ROOT/data/job.lock` | `lock_slots=1` 时为互斥锁文件路径，**与你的 cron 用同一个**才能互斥；`lock_slots>1` 时为槽文件**目录** |
+| `lock_slots` | `1` | 并发槽数。>1 时与 cron 跑批共用 `locks/slot-N.lock`，几路并发互相可见；跑批占满时问答排队等空槽 |
 | `lock_wait_sec` | `600` | 等互斥锁时长；定时跑批可能十几分钟，等它比直接失败好 |
 | `min_mem_kb` | `120000` | 低于此可用内存只在回复里提示「会偏慢」，**不拒绝回答** |
 | `reply_tail` | `3000` | 回复取输出末尾多少字 |

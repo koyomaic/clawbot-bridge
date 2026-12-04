@@ -77,6 +77,25 @@ const CHAT_TIMEOUT = CFG.chat_timeout || 900;
 // （本机 1.6GB 物理 + 4GB swap，常态可用就只有 300~500MB，350MB 的旧阈值几乎必然误拦）
 const MIN_MEM_KB = CFG.min_mem_kb || 120000;
 const LOCK_FILE = CFG.lock_file || path.join(ROOT, "data", "job.lock");
+// 并发槽（用户裁定 2026-12-04「先按 3 路，预警之后再调小」）：
+// lock_slots > 1 时 lock_file 语义变为**槽文件目录**（locks/slot-N.lock），
+// 与 cron 跑批侧（scheduler lib.sh 的 acquire_lock）共用同一套槽文件才是真互斥。
+// 问答走槽意味着：跑批占 2 路时第 3 路还能答问题，不再被 69 分钟的 RSI 堵死。
+// lock_slots=1/缺省 = 旧单文件锁路径，其他部署零影响。
+const LOCK_SLOTS = Math.max(1, Number(CFG.lock_slots) || 1);
+const SLOT_DIR = LOCK_SLOTS > 1 ? LOCK_FILE : null;
+if (SLOT_DIR) {
+  let st = null;
+  try { st = fs.statSync(SLOT_DIR); } catch {}
+  if (st && !st.isDirectory()) {
+    console.error(
+      `[bridge] lock_slots=${LOCK_SLOTS} 时 lock_file 必须指向槽目录（如 data/locks），当前是文件：${SLOT_DIR}。` +
+        `改配置，或删掉 lock_slots 走单文件锁。`,
+    );
+    process.exit(1);
+  }
+  fs.mkdirSync(SLOT_DIR, { recursive: true });
+}
 
 // 播报节流（bridge/throttle.mjs，带回归测试）。默认 0 = 关闭 —— 公开仓不默认
 // 改变别人的投递行为，本机部署在 channel/config.json 里开 throttle_sec。
@@ -374,10 +393,28 @@ function runAgent(route, userText, mode = "chat") {
       `--agent ${route.agent} --auto --archived --standalone ` +
       (model ? `--model ${model} ` : "") +
       `--title ${JSON.stringify(title)} "$(cat ${promptFile})"`;
-    // 等锁默认 10 分钟：定时跑批可能要跑十几分钟，等它比直接失败更符合「不拒答」
-    const child = spawn("flock", ["-w", String(CFG.lock_wait_sec || 600), LOCK_FILE, "/bin/bash", "-c", inner], {
-      env: { ...process.env, PYTHONIOENCODING: "utf-8" },
-    });
+    // 等槽默认 10 分钟：3 路槽全占时排队等一个空位，比直接失败更符合「不拒答」。
+    // 槽制走 bridge/slot-run.sh（与 cron 跑批共用 locks/slot-N.lock）；
+    // 单锁制保留旧 flock 路径（lock_slots=1 或未配置的部署）。
+    const child =
+      SLOT_DIR
+        ? spawn(
+            "/bin/bash",
+            [
+              path.join(HERE, "slot-run.sh"),
+              String(LOCK_SLOTS),
+              SLOT_DIR,
+              String(CFG.lock_wait_sec || 600),
+              String(title),
+              inner,
+            ],
+            { env: { ...process.env, PYTHONIOENCODING: "utf-8" } },
+          )
+        : spawn(
+            "flock",
+            ["-w", String(CFG.lock_wait_sec || 600), LOCK_FILE, "/bin/bash", "-c", inner],
+            { env: { ...process.env, PYTHONIOENCODING: "utf-8" } },
+          );
     let out = "";
     child.stdout.on("data", (d) => (out += d.toString()));
     child.stderr.on("data", (d) => (out += d.toString()));
@@ -408,8 +445,7 @@ async function handleCommand(text) {
   if (/^(状态|status|队列)$/i.test(t)) {
     const pend = fs.readdirSync(PENDING).filter((f) => f.endsWith(".json")).length;
     const sentN = fs.readdirSync(SENT).filter((f) => f.endsWith(".json")).length;
-    let cur = "空闲";
-    try { cur = fs.readFileSync(BUSY_FILE, "utf-8").trim(); } catch {}
+    const holders = lockHolders();
     const cap = await canReply();
     const okMs = lastSendOkMs();
     const lastOk = okMs
@@ -419,7 +455,7 @@ async function handleCommand(text) {
       `桥接状态\n账户：${ACCOUNT || "未登录"}\n回复上下文：${cap.ok ? "可用" : cap.reason}\n` +
       `播报队列：待发 ${pend} / 已发 ${sentN}\n上次成功发送：${lastOk}` +
       `${cap.degraded ? `\n⚠ 发送退避中（连续失败 ${sendFailStreak} 次），约 ${cap.retryInSec}s 后重试` : ""}\n` +
-      `互斥锁：${cur}\n可用内存：${Math.round(memAvailableKB() / 1024)} MB`
+      `跑批槽：${holders.length ? holders.join("；") : "空闲"}（共 ${LOCK_SLOTS} 路）\n可用内存：${Math.round(memAvailableKB() / 1024)} MB`
     );
   }
 
@@ -515,11 +551,11 @@ client.on("message", async (msg) => {
   }
   const pos = chatQueue.length;
   const mem = memAvailableKB();
-  const holder = lockHolder();
+  const holders = lockHolders();
   const notes = [];
   if (pos > 1) notes.push(`前面还有 ${pos - 1} 条在处理`);
   if (mem < MIN_MEM_KB) notes.push(`本机可用内存只剩 ${Math.round(mem / 1024)}MB，会偏慢`);
-  if (holder) notes.push(`定时跑批「${holder}」占着互斥锁，要排队等它`);
+  if (holders.length) notes.push(`跑批槽被占：${holders.join("、")}，要排队等空槽`);
   const names = routes.map((r) => r.label || r.agent).join(" + ");
   const what = isFallback
     ? "处理中"
@@ -535,13 +571,24 @@ client.on("message", async (msg) => {
   pumpChat().catch((e) => log("pumpChat 异常", String(e)));
 });
 
-// 当前持有全局跑批锁的任务名（没有则 null）
-function lockHolder() {
-  try {
-    return fs.readFileSync(BUSY_FILE, "utf-8").trim() || null;
-  } catch {
-    return null;
+// 当前持有跑批槽的任务名列表（空 = 空闲）。
+// 槽制：读 locks/slot-*.txt 的首词；单锁制：读 current_job.txt。
+function lockHolders() {
+  const out = [];
+  if (SLOT_DIR) {
+    try {
+      for (const f of fs.readdirSync(SLOT_DIR).filter((x) => /^slot-\d+\.txt$/.test(x)).sort()) {
+        const first = (fs.readFileSync(path.join(SLOT_DIR, f), "utf-8").trim().split(/\r?\n/)[0] || "").trim();
+        if (first) out.push(first.split(/\s+/)[0]);
+      }
+    } catch {}
+  } else {
+    try {
+      const t = fs.readFileSync(BUSY_FILE, "utf-8").trim().split(/\s+/)[0];
+      if (t) out.push(t);
+    } catch {}
   }
+  return out;
 }
 
 // 串行处理问答队列：一条跑完再跑下一条（本机内存小，且与定时跑批共用一把锁）
