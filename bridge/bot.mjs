@@ -65,6 +65,34 @@ const HOST = CFG.host || "127.0.0.1";
 const PORT = Number(CFG.port || 8787);
 const FLUSH_INTERVAL = (CFG.flush_interval_sec || 60) * 1000;
 const FLUSH_BATCH = CFG.flush_batch || 6;
+
+// 附件（file 字段）允许的本地根目录：/push 只监听 127.0.0.1，但接口毕竟接受文件路径，
+// 不设白名单就等于「本地任意文件外发」。默认放行 /root/projects/（三个研判仓 + 调度器
+// 的报告都在里面），要收窄就在 config.json 配 media_roots。
+const MEDIA_ROOTS = (Array.isArray(CFG.media_roots) && CFG.media_roots.length
+  ? CFG.media_roots
+  : ["/root/projects/"]
+).map((r) => path.resolve(String(r)));
+const MEDIA_MAX_BYTES = (CFG.media_max_mb || 20) * 1024 * 1024;
+
+// 附件预检：路径在白名单内 + 是普通文件 + 不超限。返回 {ok, abs, err}。
+// enqueue 和 flush 各查一次（flush 时文件可能已被轮转/删除，届时跳过附件但正文照发）。
+function validateMedia(file) {
+  const abs = path.resolve(String(file || ""));
+  if (!path.isAbsolute(abs)) return { ok: false, abs, err: "not absolute path" };
+  if (!MEDIA_ROOTS.some((r) => abs === r || abs.startsWith(r + path.sep))) {
+    return { ok: false, abs, err: `outside media_roots (${MEDIA_ROOTS.join(",")})` };
+  }
+  let st;
+  try {
+    st = fs.statSync(abs);
+  } catch (e) {
+    return { ok: false, abs, err: `stat: ${e.code || e.message}` };
+  }
+  if (!st.isFile()) return { ok: false, abs, err: "not a regular file" };
+  if (st.size > MEDIA_MAX_BYTES) return { ok: false, abs, err: `too large (${st.size} > ${MEDIA_MAX_BYTES})` };
+  return { ok: true, abs, err: "" };
+}
 const CHUNK = CFG.chunk_size || 1800;
 const ROUTES = Array.isArray(CFG.routes) ? CFG.routes : [];
 // 兜底路由：没命中任何关键词的消息交给它，**绝不拒答**。
@@ -206,6 +234,38 @@ async function sendRaw(text) {
   return true;
 }
 
+// 附件发送：wechat-channel 的 sendMedia（读文件 → AES → CDN 上传 → 发消息引用）。
+// 返回值三态，flush 按此决策：
+//   true  = 已发出（含通道健康度复位）
+//   false = 通道故障（noteSendFail 已记账）→ 整批暂停重试，消息留在 pending
+//   null  = 本地预检不过（文件没了/超限/出白名单）→ 跳过附件、正文照发，别让
+//           一条坏附件把后面排队的简讯全卡死（毒丸保护）
+async function sendMediaFile(absPath) {
+  if (!ACCOUNT || !PEER) return false;
+  const v = validateMedia(absPath);
+  if (!v.ok) {
+    log(`附件预检失败，跳过：${absPath}（${v.err}）`);
+    return null;
+  }
+  let r;
+  try {
+    r = await client.sendMedia(ACCOUNT, PEER, v.abs, { text: "" });
+  } catch (e) {
+    noteSendFail(String(e?.message || e));
+    return false;
+  }
+  if (!r || r.success === false) {
+    noteSendFail(JSON.stringify(r));
+    return false;
+  }
+  sendFailStreak = 0;
+  lastSendOkAt = Date.now();
+  skipLog.clear();
+  log(`附件已发 ${v.abs}`);
+  await new Promise((res) => setTimeout(res, CFG.send_interval_ms || 600));
+  return true;
+}
+
 // 发送健康度：连续失败就退避，别拿着同一个坏上下文每分钟去撞服务器。
 // 2026-12-03 实测：并发 flush 把同一条消息发了两遍之后，服务端连续 27 次回
 // "prepare failed"（本地 getReplyCapability 仍说能回），桥却一直重试，日志刷满、
@@ -293,6 +353,12 @@ async function flushQueue(reason) {
         continue;
       }
       const body = `${doc.title ? `【${doc.title}】\n` : ""}${doc.text}`;
+      // 附件先发、正文后发：附件失败 → break 整批留在 pending 重试（重试只会重发附件，
+      // 不会先漏一遍正文再重来）。本地预检不过（附件没了）→ 跳过附件只发正文，别卡队列。
+      if (doc.file) {
+        const m = await sendMediaFile(doc.file);
+        if (m === false) break;
+      }
       if (!(await sendRaw(body))) break;
       try {
         fs.renameSync(fp, path.join(SENT, f));
@@ -698,7 +764,7 @@ const server = http.createServer((req, res) => {
     // 报文解析在 bridge/payload.mjs（带回归测试）—— 曾经在这里用 `doc.text || ""` 取值，
     // 钉钉 text 报文的 doc.text 是对象，String() 之后就成了字面量 "[object Object]"
     // 一路发到微信上，而接口仍回 errcode:0，调用方以为成功了。
-    const { title, text, source, rejected } = parsePushPayload(
+    const { title, text, source, file, rejected } = parsePushPayload(
       raw,
       req.url === "/dingtalk" ? "dingtalk-shim" : "http",
     );
@@ -708,6 +774,17 @@ const server = http.createServer((req, res) => {
       // dt_push.py 一类调用方会检查 errcode 并把 errmsg 打到 stderr，这样才看得见。
       log(`入队被拒（${req.url}）：${rejected}`);
       return send({ errcode: 400, errmsg: rejected }, 400);
+    }
+
+    // 附件白名单（见 validateMedia）：不在白名单/文件不存在/超限 → 拒绝入队，如实回 400
+    let mediaAbs = "";
+    if (file) {
+      const v = validateMedia(file);
+      if (!v.ok) {
+        log(`附件被拒（${req.url}）：${file}（${v.err}）`);
+        return send({ errcode: 400, errmsg: `file rejected: ${v.err}` }, 400);
+      }
+      mediaAbs = v.abs;
     }
 
     // 播报节流（bridge/throttle.mjs）：同一指纹在冷却窗内只入队一条。
@@ -750,6 +827,7 @@ const server = http.createServer((req, res) => {
           source,
           title: String(title).slice(0, 120),
           text: body,
+          ...(mediaAbs ? { file: mediaAbs } : {}),
         },
         null,
         2,

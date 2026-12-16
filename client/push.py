@@ -52,7 +52,7 @@ def _bridge_url() -> str:
         return "http://127.0.0.1:8787"
 
 
-def enqueue(title: str, text: str, source: str = "manual") -> Path:
+def enqueue(title: str, text: str, source: str = "manual", media: str = "") -> Path:
     PENDING.mkdir(parents=True, exist_ok=True)
     SENT.mkdir(parents=True, exist_ok=True)
     text = (text or "").strip()
@@ -65,6 +65,8 @@ def enqueue(title: str, text: str, source: str = "manual") -> Path:
         "title": (title or "").strip()[:120],
         "text": text,
     }
+    if media:
+        doc["file"] = media   # 桥端 flush 时先发附件再发正文
     name = dt.datetime.now().strftime("%Y%m%d-%H%M%S") + f"-{uuid.uuid4().hex[:6]}.json"
     path = PENDING / name
     tmp = path.with_suffix(".tmp")
@@ -125,6 +127,7 @@ def main() -> int:
     ap.add_argument("--title", default="")
     ap.add_argument("--text", default="")
     ap.add_argument("--file", default="", help="读取文件内容作为正文")
+    ap.add_argument("--media", default="", help="附件文件的路径（桥端按 media_roots 白名单校验后随消息发出）")
     ap.add_argument("--stdin", action="store_true", help="从 stdin 读正文")
     ap.add_argument("--source", default="manual", help="来源标记，便于排查")
     ap.add_argument("--status", action="store_true", help="查看队列与上下文状态")
@@ -143,12 +146,24 @@ def main() -> int:
     elif a.stdin:
         text = sys.stdin.read()
 
+    if not text.strip() and a.media:
+        text = "（正文见附件）"   # 桥端拒绝空正文；纯附件播报给个占位
+
     if not text.strip():
         print("[push] 正文为空，不入队", file=sys.stderr)
         return 1
 
-    path = enqueue(a.title or a.source, text, a.source)
-    print(f"[push] 已入队 {path.name}（title={a.title or a.source} source={a.source}）")
+    media = ""
+    if a.media:
+        p = Path(a.media)
+        if not p.is_file():
+            print(f"[push] 附件不存在：{p}", file=sys.stderr)
+            return 1
+        media = str(p.resolve())
+
+    path = enqueue(a.title or a.source, text, a.source, media=media)
+    print(f"[push] 已入队 {path.name}（title={a.title or a.source} source={a.source}"
+          f"{' +附件 ' + media if media else ''}）")
     notify_bridge()
     return 0
 

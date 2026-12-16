@@ -17,7 +17,7 @@ function str(v) {
  * 解析 POST /push 与 POST /dingtalk 的报文。
  *
  * 支持四种形态：
- *   A) 本桥原生      {title, text, source}
+ *   A) 本桥原生      {title, text, source, file?}  file=附件绝对路径（bot.mjs 白名单校验）
  *   B) 钉钉 text     {msgtype:"text", text:{content}}
  *   C) 钉钉 markdown {msgtype:"markdown", markdown:{title, text}}
  *   D) 钉钉 link / actionCard / feedCard（取标题+正文拼一段可读文本）
@@ -65,10 +65,14 @@ export function parsePushPayload(raw, defaultSource = "http") {
 
   let title = str(doc.title);
   let text = "";
+  // 附件路径：只有原生报文（A 分支）认，钉钉兼容载荷一概忽略 —— 附件是本机文件，
+  // 外部 webhook 不应该能指定服务器上的路径。
+  let file = "";
 
   // A) 原生：text 是字符串
   if (typeof doc.text === "string") {
     text = doc.text;
+    file = str(doc.file);
   } else if (doc.text && typeof doc.text === "object") {
     // B) 钉钉 text：{content} —— 就是上面那个 bug 的位置，别再用 String() 糊过去
     text = str(doc.text.content) || str(doc.text.text);
@@ -116,5 +120,5 @@ export function parsePushPayload(raw, defaultSource = "http") {
       rejected: `no text field recognized (msgtype=${str(doc.msgtype) || "-"}, keys=${Object.keys(doc).join(",") || "-"})`,
     };
   }
-  return { title, text, source, rejected: null };
+  return { title, text, source, file, rejected: null };
 }

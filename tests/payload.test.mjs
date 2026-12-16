@@ -22,6 +22,14 @@ console.log("== A) 本桥原生 {title,text,source} ==");
   const r = parsePushPayload(JSON.stringify({ text: "只有正文" }), "dingtalk-shim");
   ok("缺省 source 用传入的默认值", r.source === "dingtalk-shim", r.source);
 }
+{
+  // 附件字段：原生报文才透传（白名单校验在 bot.mjs，这里只锁解析形状）
+  const r = parsePushPayload(JSON.stringify({ text: "报告见附件", file: "/root/projects/fg_researcher/reports/x/report.html" }));
+  ok("file 透传", r.file === "/root/projects/fg_researcher/reports/x/report.html", JSON.stringify(r.file));
+  ok("没带附件时 file 为空", parsePushPayload(JSON.stringify({ text: "纯文本" })).file === "");
+  const dt = parsePushPayload(JSON.stringify({ msgtype: "text", text: { content: "钉钉" }, file: "/etc/passwd" }));
+  ok("钉钉载荷不透传 file（外部 webhook 不能指定本地路径）", dt.file === "", JSON.stringify(dt.file));
+}
 
 console.log("== B) 钉钉 text 报文（就是出过 bug 的那个形状）==");
 {

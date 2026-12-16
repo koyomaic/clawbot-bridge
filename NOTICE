@@ -33,3 +33,22 @@ All trademarks are the property of their respective owners.
 DingTalk is a product of Alibaba. The DingTalk webhook compatibility shim and
 the optional mirroring feature in this project are not affiliated with or
 endorsed by Alibaba.
+
+--------------------------------------------------------------------
+Local vendor patches (re-apply after npm install/update)
+--------------------------------------------------------------------
+
+wechat-channel@1.1.0 — outbound media aes_key encoding fix
+  Script : deploy/patch-wechat-channel-aeskey.sh (idempotent)
+  File   : node_modules/wechat-channel/dist/messaging/sender-media.js
+  Issue  : images sent by the bot showed as "图片已过期或已被清理" on the
+           phone. sender-media.js converted the uploader's hex aeskey to a
+           raw-bytes Buffer before sender.js base64'd it, emitting
+           base64(raw bytes); Tencent's official openclaw-weixin keeps the
+           hex string so aes_key = base64(hex text). The phone's image
+           pipeline follows the official encoding, decrypted with a wrong
+           key and reported the generic media-expired placeholder (the file
+           pipeline is tolerant, which is why .html attachments never
+           showed the symptom). Found 2026-12-09 via the track_pk card push.
+  Fix    : drop the hex->Buffer conversion in the three sendMedia branches
+           so sender.js base64s the hex text, byte-identical to official.
