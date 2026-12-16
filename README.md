@@ -87,17 +87,21 @@ cron/脚本 ──► 队列文件（data/outbox/pending/*.json）
 - 🔁 **钉钉 webhook 无缝改道**：接住钉钉自定义机器人的 POST 载荷（`msgtype: text|markdown`），
   已有钉钉推送的项目**改一行配置**就能把播报转进微信，业务代码零改动
 - 🧾 **可靠投递**：落盘队列、原子写入（`rename`）、发送后归档、超长自动分片（默认 1800 字/条）
+- 📎 **附件**（可选）：队列条目带 `file` 绝对路径 → 走 `wechat-channel` 的 `sendMedia`
+  （图片/视频/文件），**先发附件再发正文**；`media_roots` 白名单 + 大小上限防任意文件外发
 - 📮 **双通道**：可选同时镜像到钉钉企业机器人单聊（微信发不出去时的兜底）
 
 **问答入口（可选，`routes` 与 `fallback` 都留空即关闭）**
 
 - 💬 **关键词路由**：微信里发「xxx 现在怎么看」→ 在指定目录无头起 `opencode run --agent <id>`
   → 结果直接回到微信
-- 🔒 **与定时任务互斥**：问答和 cron 跑批共用一把 `flock`，不会两个 LLM 会话抢内存
-- 🧠 **只提示不拒答**：可用内存偏低、锁被定时跑批占着、前面还有排队 —— 都只在那句「处理中」
-  里附一条说明，然后照常执行（小内存机器上「拒绝起跑」几乎等于永久拒答）
+- 🔒 **与定时任务互斥**：问答和 cron 跑批共用同一套 `flock`（单锁，或 `lock_slots` 路并发槽），
+  不会两个 LLM 会话抢内存
+- 🧠 **只提示不拒答**：可用内存偏低、跑批槽被占着、前面还有排队 —— 都只在回执那句
+  「收到，…」里附一条说明，然后照常执行（小内存机器上「拒绝起跑」几乎等于永久拒答）
 - 🧷 **兜底不拒答**：没命中关键词的消息一律交给通用助手（`fallback`），任何提问都有实质回应
-- 🔢 **问答串行排队**：并发提问不会互相打断，也不会被「正在忙」挡回去，只告诉你排在第几位
+- 🔢 **问答排队不拒答**：并发提问进 `chatQueue` 排队（并发窗口 = `chat_concurrency`，默认等于
+  `lock_slots`），不会被「正在忙」挡回去，只告诉你前面还有几条
 - ✋ **问答 ≠ 跑批**：问业务 agent 默认只读现有产出作答，**不会**擅自跑整套日度 SOP 改台账；
   要跑完整流程得明说（`run_pattern` 判定，带回归测试）
 
@@ -105,7 +109,8 @@ cron/脚本 ──► 队列文件（data/outbox/pending/*.json）
 
 - systemd 单元模板 + 一键安装脚本，崩溃自动重启
 - `/health` 一眼看清：登录账户、回复上下文、队列积压、可用内存
-- 全链路日志，队列条目带 `source` 标记便于排查
+- 全链路日志：队列条目带 `source` 标记；问答记 `路由 → …` 与 `回复 <标签>（模式，退出码，用时）：<正文摘要>`
+  （用户侧回复不带标签，排查看日志）
 
 ---
 
@@ -159,6 +164,9 @@ sudo ./deploy/install.sh --root /var/lib/clawbot   # 数据放仓库外（推荐
 
 `install.sh` 是幂等的：装 npm 依赖、建目录、从模板生成 `config.json`（**不会覆盖已有的**）、
 装并 enable systemd 服务。
+
+⚠️ 例外：**systemd unit 每次都按模板重写**（`sed … > /etc/systemd/system/clawbot-bridge.service`）。
+本地调过 `MemoryMax` / `MemoryHigh` 等参数的话，重跑 `install.sh` 前先备份那个 unit。
 
 ### 2. 扫码登录
 
@@ -219,7 +227,7 @@ crontab 示例：
 
 | 方法 | 路径 | 用途 |
 |---|---|---|
-| `POST` | `/push` | 入队一条消息：`{"title":"…","text":"…","source":"…"}` |
+| `POST` | `/push` | 入队一条消息：`{"title":"…","text":"…","source":"…","file":"<可选，附件绝对路径>"}` |
 | `POST` | `/dingtalk` | 钉钉 webhook 兼容入口（见下） |
 | `POST` | `/notify` | 只触发一次 flush，不入队（`push.py` 用的就是它） |
 | `GET` | `/health` | 账户 / peer / 积压数 / 路由 / 可用内存 / **发送端健康度** |
@@ -234,6 +242,26 @@ curl -s -X POST http://127.0.0.1:8787/push \
 **返回码约定**：成功入队返回 `{"errcode":0,"errmsg":"queued"}`（HTTP 200）——
 兼容只看 `errcode == 0` 判成功的钉钉 webhook 调用方。
 **报文认不出来时返回 HTTP 400 + `{"errcode":400,"errmsg":"<原因>"}`**，不会假装成功。
+
+### 附件（可选）：队列条目带 `file` 字段
+
+队列条目多带一个 `file`（**绝对路径**），桥 flush 时**先发附件、再发正文**：
+
+```bash
+curl -s -X POST http://127.0.0.1:8787/push \
+  -H 'Content-Type: application/json' \
+  -d '{"title":"玻璃日盘","text":"见附图","source":"report","file":"/srv/reports/fg.png"}'
+```
+
+- **白名单**：`media_roots`（默认 `/root/projects/`，**这是本机部署的路径，抄过去记得改**）之外的
+  路径一律拒绝。`/push` 只监听 127.0.0.1，但接口毕竟吃文件路径，不设白名单等于本地任意文件外发
+- **大小上限**：`media_max_mb`（默认 20MB）
+- **毒丸保护**：入队和 flush 各预检一次。flush 时文件已被轮转/删除 → 只跳过附件、正文照发；
+  通道故障（发送失败）→ 整批留在 pending 重试（重试只重发附件，不会先漏一遍正文）
+- **依赖 vendor 补丁**：wechat-channel@1.1.0 出站媒体 aes_key 编码有 bug（图片在微信里显示
+  「已过期或已被清理」），要跑一次 `deploy/patch-wechat-channel-aeskey.sh`。
+  **`npm install`/升级后必须重跑**（没有 postinstall 自动挂载）；脚本用 `grep` 判断「已打过」，
+  上游改了被 patch 的那一行会误报「补丁已在」，升级后请实际发张图验证
 
 ### 播报节流（可选）：同一指纹的推送 15 分钟只入队一条
 
@@ -304,8 +332,9 @@ curl -s -X POST http://127.0.0.1:8787/push \
 
 在 `config.json` 里配 `routes`，微信消息就会按关键词路由到指定的 CLI agent；
 **再配一个 `fallback`，没命中关键词的消息也照样有人接**。
-一条消息命中多条路由时（「甲醇和玻璃现在怎么看」），命中的几条会**串行逐仓跑**，
-回复各自带路由标签 —— 不会只答半边。
+一条消息命中多条路由时（「甲醇和玻璃现在怎么看」），命中的几条**都会跑**（并发窗口内并行、
+超出则排队），每条路由只答自己那仓 —— 不会只答半边。**给用户的回复里不带路由标签**
+（2026-12-16 起：用户不需要看是哪个 agent 在答），标签只写进日志与槽登记。
 
 ```jsonc
 {
@@ -338,7 +367,7 @@ flock -w 600 <lock_file> /bin/bash -c \
    --auto --archived --standalone --title "<label>" "$(cat <临时 prompt 文件>)"'
 ```
 
-先回一句「处理中」（如果前面有排队、内存偏紧、或锁被定时跑批占着，会一并说明原因），
+先回一句回执「收到，问答中…」（前面有排队、内存偏紧、或跑批槽被占着会一并说明原因；回执里不带路由名），
 跑完把输出末段（默认 3000 字）发回来。每条路由都能单独覆盖 `chat_timeout` / `model` /
 `prompt_suffix` / `run_timeout`。
 
@@ -364,11 +393,11 @@ flock -w 600 <lock_file> /bin/bash -c \
 
 | 发什么 | 回什么 |
 |---|---|
-| `状态` / `status` / `队列` | 账户、回复上下文、队列积压、互斥锁持有者、可用内存 |
+| `状态` / `status` / `队列` | 账户、回复上下文、队列积压、持锁者（单锁制读 `current_job.txt`，槽制读 `locks/slot-*.txt`）、可用内存 |
 | `帮助` / `help` / `菜单` | 从 `routes` + `fallback` 自动生成的指令表，含问答/跑批说明 |
 | `早` / `hi` / `你好` / `测试` … | 只刷新上下文 + 回一句确认，**不起 agent** |
 | 语音 / 表情 / 图片等非文本 | **照样刷新上下文并补发积压播报**（保活消息是语音也不影响当天投递），回一句「只支持文字」（10 分钟内不重复） |
-| 其他任何内容 | 命中 `routes` 就交给对应 agent（默认问答模式，命中几条串行跑几条）；否则交给 `fallback` |
+| 其他任何内容 | 命中 `routes` 就交给对应 agent（默认问答模式，命中几条跑几条、并发窗口内并行）；否则交给 `fallback` |
 
 ### 五个刻意的设计决定
 
@@ -383,7 +412,7 @@ flock -w 600 <lock_file> /bin/bash -c \
 3. **打招呼类单独识别。** 用户每天那句激活上下文的「早」不应该有副作用，
    所以它走独立分支，只回确认信息、不起 agent。正则可用 `greeting_pattern` 覆盖。
 4. **资源紧张只提示、不拒答。** 内存低于 `min_mem_kb`、锁被定时跑批占着、前面还有排队——
-   这些都只在「处理中」那句里附一条说明，然后照常排队执行。拒答的代价（用户以为机器人坏了）
+   这些都只在回执那句里附一条说明，然后照常排队执行。拒答的代价（用户以为机器人坏了）
    比等几分钟更高。
 5. **任何入站消息（哪怕读不了内容）都先刷新上下文。** 语音/表情/图片同样携带新的
    contextToken —— ClawBot 的根限是「只能回复」，上下文是一切投递的前提。旧版在
@@ -395,14 +424,14 @@ flock -w 600 <lock_file> /bin/bash -c \
 
 - flush 有**互斥**：入队后的即时 flush、`/notify`、60 秒定时器三处都会触发，并发进入会
   把同一条消息**发两遍**再抛一个 rename ENOENT（实测过两次）—— 正在 flush 时后来的直接返回
-- 问答之间**串行排队**（`chatQueue`），一条跑完再跑下一条；提问时告诉你前面还有几条
+- 问答进 `chatQueue` 排队，**并发窗口内并行**（见下条 `chat_concurrency`），跑完一个补一个；提问时告诉你前面还有几条
 - **并发槽**（`lock_slots`，默认 1）：>1 时 `lock_file` 指向槽目录（`locks/slot-N.lock`），
   桥问答与 cron 跑批共用同一套槽文件（跑批侧用同样的 flock 槽语义，见 `bridge/slot-run.sh`
   的头部注释）。跑批占满所有槽时，问答排队等空位（`lock_wait_sec`，默认 600s），
   等不到回「超时被杀」而不是拒答。**小内存机器从 1 路放开到 N 路前，先确认 swap 够用**
 - 问答队列**可并行**（`chat_concurrency`，默认 = `lock_slots`）：一条消息命中多路由
-  （「甲醇和玻璃」）时几仓同时跑、各自带标签回复；并发提问同理。
-  想回到一次一条的旧行为，设 `chat_concurrency: 1`
+  （「甲醇和玻璃」）时几仓同时跑；并发提问同理。**回复不带路由标签**，标签只进日志
+  （`路由 → …` / `回复 …`）与槽登记。想回到一次一条的旧行为，设 `chat_concurrency: 1`
 - 可用内存低于 `min_mem_kb` 时**只提示不拒绝**；小内存机器建议先加 swap（见下文）
 - 用户消息内容会拼进 prompt：**这等于给了微信对端一个执行你 agent 的入口**。
   只有你自己的微信能发消息给这个机器人，但风险仍然实在：
@@ -427,6 +456,8 @@ flock -w 600 <lock_file> /bin/bash -c \
 | `send_fail_threshold` | `3` | 连续发送失败多少次后进入退避（见「发送端故障」） |
 | `send_fail_cooldown_sec` | `600` | 退避时长；期间不再尝试发送，用户来消息会立刻解除 |
 | `max_text` | `3800` | 入队正文长度上限，超出截断并附一行截断提示 |
+| `media_roots` | `["/root/projects/"]` | 附件（`file` 字段）允许的本地根目录白名单。**默认值是本机部署路径**，换机器部署务必改 |
+| `media_max_mb` | `20` | 单个附件大小上限（MB） |
 | `agent_bin` | `opencode` | 问答路由用的 CLI |
 | `model` | 空 | 传给 `--model`；留空则用 CLI 默认模型 |
 | `chat_timeout` | `900` | 单次**问答**超时（秒） |
@@ -475,8 +506,9 @@ flock -w 600 <lock_file> /bin/bash -c \
 ├── state/                    微信登录凭证（700，不入库，泄露=机器人被接管）
 ├── data/
 │   ├── peer.json             最近可回复的对端与时间
-│   ├── job.lock              互斥锁
-│   ├── current_job.txt       当前持锁任务（「状态」指令会读）
+│   ├── job.lock              互斥锁（单锁制：`lock_slots`=1 或缺省）
+│   ├── current_job.txt       当前持锁任务（单锁制；「状态」指令会读）
+│   ├── locks/                并发槽（`lock_slots`>1）：`slot-N.lock` 锁文件 + `slot-N.txt` 登记谁在跑
 │   └── outbox/{pending,sent}/  待发 / 已发队列
 └── logs/
     ├── bridge.log            桥自己的结构化日志
@@ -498,6 +530,7 @@ BRIDGE_ROOT=/var/lib/clawbot python3 client/push.py --status
 ls /var/lib/clawbot/data/outbox/pending/     # 看积压
 ls /var/lib/clawbot/data/outbox/sent/ | tail # 看已发
 
+./deploy/patch-wechat-channel-aeskey.sh      # npm install/升级后重跑（发图片依赖它）
 npm run login -- --force                     # 换号 / 凭证失效后重登
 npm test                                     # 意图判定回归测试（改 run_pattern 前后都该跑）
 ```
@@ -516,7 +549,14 @@ sudo sysctl -w vm.swappiness=20
 ```
 
 systemd 单元里已经带了 `MemoryMax=320M` / `MemoryHigh=240M`，按机器情况调。
-问答路由请配 `lock_file` 与 cron 共用一把锁，**串行**跑，别指望并发。
+
+**这个上限是「桥 + 它 spawn 出来的问答会话」的总账**：桥用 `spawn` 拉起的 `opencode run`
+留在同一个 cgroup 里（没有 detached / systemd-run），实测 1~2 路问答就能顶到 240M。
+要放开并发槽，先把 `MemoryMax` / `MemoryHigh` 一起调大（或用 `systemd-run --scope` 把 agent
+移出桥的 cgroup），否则并发一上来先被限流、再被 OOM —— 而 systemd 默认 `OOMPolicy=stop`
+会把**整个桥**停掉，在跑的问答回复全丢。
+
+问答路由请配 `lock_file` 与 cron 共用同一套锁/槽，别让两边各跑各的。
 
 ---
 
@@ -535,8 +575,8 @@ systemd 单元里已经带了 `MemoryMax=320M` / `MemoryHigh=240M`，按机器�
 | 日志 `sendText 失败（连续第 N 次）：prepare failed` | 服务端不认当前上下文；**本地查不出来**（`getReplyCapability` 仍报可回复） | 让用户给机器人发一条消息即可复位（见下） |
 | `/health` 里 `send.degraded` 为 `true` | 连续失败达阈值，桥正在退避不重试 | 同上：发一条消息；或等 `send.retry_in_sec` 归零 |
 | 微信里发的消息内容变成 `[object Object]` | 老版本对钉钉 text 报文取值有 bug | 升级到含 `bridge/payload.mjs` 的版本；`npm test` 有回归断言 |
-| 回复里说"前面还有 N 条在处理" | 问答串行排队中（正常行为） | 等即可；`data/current_job.txt` 看当前是谁在跑 |
-| 回复里说"定时跑批占着互斥锁" | cron 跑批持锁，问答在等（默认最多 600s） | 正常；跑批结束会自动继续。嫌久可调小 `lock_wait_sec` |
+| 回复里说"前面还有 N 条在处理" | 问答在 `chatQueue` 排队（正常行为） | 等即可；槽制看 `data/locks/slot-*.txt`、单锁制看 `data/current_job.txt` |
+| 回复里说"跑批槽被占：xxx，要排队等空槽" | cron 跑批占着锁/槽，问答在等（默认最多 600s） | 正常；跑批结束会自动继续。嫌久可调小 `lock_wait_sec` |
 | 回复里说"可用内存只剩 xx MB，会偏慢" | 低于 `min_mem_kb` 提示阈值 | 只是提示，仍会执行；想少看到它就加 swap 或调低阈值 |
 | 问答等了很久最后回"超时被杀" | 超过 `chat_timeout`（默认 900s） | 把问题拆小，或调大对应路由的 `chat_timeout` |
 | 回"本桥未配置兜底助手" | 消息没命中 `routes`，且没配 `fallback` | 配一个 `fallback`（见「微信问答路由」），兜底不该缺 |
@@ -590,8 +630,10 @@ curl -s http://127.0.0.1:8787/health | python3 -c 'import json,sys;print(json.lo
 
 - **不能主动推送**（协议限制，无解，只能靠队列 + 用户每日激活）
 - 回复对象是"最近发消息给你的那个微信"（单 peer）。多用户场景需要自己扩展 `peer` 管理
-- 只发文本。`wechat-channel` 支持图片/视频/文件（`sendMedia`），本桥暂未接线
-  —— 需要的话把文件路径塞进队列条目再扩展 `sendRaw` 即可
+- 附件已接线（`file` 字段 → `sendMedia`），但**依赖手工 vendor 补丁**
+  `deploy/patch-wechat-channel-aeskey.sh`：`npm install`/升级后不会自动重装，没打或上游改了
+  被 patch 的那一行时，图片在微信里会显示「已过期或已被清理」（文件管线宽容，html 附件不暴露）
+- 附件路径校验用 `statSync`，**跟随软链**：白名单目录里一个指向外部的软链能绕过 `media_roots`
 - 只在 Linux 上测过（systemd + flock + /proc/meminfo）
 - 长轮询收消息，不是推送：极端情况下消息到达有秒级延迟
 - 队列是文件系统实现的，够用但不上规模；单机数万条/天没问题，再高请换 Redis/SQLite
@@ -606,15 +648,19 @@ clawbot-bridge/
 │   ├── bot.mjs               常驻桥：HTTP 接口 + 队列 flush + 问答路由
 │   ├── intent.mjs            意图判定：问答 / 跑批 / 打招呼（单独成模块是为了可测）
 │   ├── payload.mjs           HTTP 入队报文解析：钉钉 5 种 msgtype + 原生 + 裸文本
+│   ├── throttle.mjs          播报节流：指纹 + 冷却窗 + 豁免表（单独成模块是为了可测）
+│   ├── slot-run.sh           问答侧并发槽取锁（与 cron 跑批共用 `locks/slot-N.lock`）
 │   └── login.mjs             扫码登录
 ├── client/
 │   └── push.py               播报客户端（cron/脚本用，零依赖标准库）
 ├── tests/
 │   ├── intent.test.mjs       意图判定回归测试
-│   └── payload.test.mjs      报文解析回归测试（锁住 "[object Object]" 那个 bug）
+│   ├── payload.test.mjs      报文解析回归测试（锁住 "[object Object]" 那个 bug）
+│   └── throttle.test.mjs     节流回归测试（含实录推送序列）
 ├── deploy/
-│   ├── install.sh            一键安装（幂等）
-│   └── clawbot-bridge.service  systemd 单元模板
+│   ├── install.sh            一键安装（幂等；systemd unit 每次按模板重写）
+│   ├── clawbot-bridge.service  systemd 单元模板
+│   └── patch-wechat-channel-aeskey.sh  wechat-channel 出站媒体 aes_key 补丁（npm install 后重跑）
 ├── config.example.json       配置模板（带逐字段说明）
 ├── package.json
 ├── LICENSE                   MIT
