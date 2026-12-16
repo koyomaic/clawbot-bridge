@@ -11,6 +11,10 @@
   "chunk_size": 1800,
   "send_interval_ms": 600,
 
+  "_附件": "队列条目可带 file（绝对路径）走 sendMedia 发图片/视频/文件，先发附件再发正文。media_roots 是允许的本地根目录白名单——**不配或空数组 = 附件关闭**（带 file 的入队直接 400 拒绝）。接口只监听 127.0.0.1，但吃文件路径，不设白名单等于本地任意文件外发，所以默认不给任何路径。发图片还依赖 deploy/patch-wechat-channel-aeskey.sh（npm install 后要重跑）",
+  "media_roots": [],
+  "media_max_mb": 20,
+
   "_发送退避": "有一类故障本地查不出来：getReplyCapability 说可回复，但服务端对每次 sendText 都回 prepare failed。连续失败达阈值就退避，别再拿着同一个坏上下文每分钟撞一次服务器（日志会被刷满，通道也不会自己恢复）。用户发来任何消息都会立刻解除退避——那是唯一的恢复手段。",
   "send_fail_threshold": 3,
   "send_fail_cooldown_sec": 600,

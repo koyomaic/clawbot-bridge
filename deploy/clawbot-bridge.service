@@ -14,7 +14,12 @@ Environment=NODE_ENV=production
 Environment=BRIDGE_ROOT=__BRIDGE_ROOT__
 Environment=BRIDGE_CONFIG=__BRIDGE_CONFIG__
 Environment=BRIDGE_STATE=__BRIDGE_STATE__
-# 小内存机器上给个硬上限，别让桥把别的进程挤爆（按需调整或删除）
+# 小内存机器上给个硬上限，别让桥把别的进程挤爆（按需调整或删除）。
+# 注意这是「桥 + 它 spawn 出来的问答会话」的**总账**：bot.mjs 用 spawn 拉起 opencode，
+# 会话留在同一个 cgroup 里（没有 detached / systemd-run），实测 1~2 路问答就能顶到 240M。
+# 要放开 lock_slots 并发，先把这两个值一起调大（或用 systemd-run --scope 把 agent 移出
+# 本 cgroup），否则并发一上来先被限流、再被 OOM —— 而 systemd 默认 OOMPolicy=stop
+# 会把**整个桥**停掉，在跑的问答回复全丢。
 MemoryMax=320M
 MemoryHigh=240M
 StandardOutput=append:__BRIDGE_ROOT__/logs/bridge.stdout.log

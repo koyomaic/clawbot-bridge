@@ -87,8 +87,9 @@ cron/脚本 ──► 队列文件（data/outbox/pending/*.json）
 - 🔁 **钉钉 webhook 无缝改道**：接住钉钉自定义机器人的 POST 载荷（`msgtype: text|markdown`），
   已有钉钉推送的项目**改一行配置**就能把播报转进微信，业务代码零改动
 - 🧾 **可靠投递**：落盘队列、原子写入（`rename`）、发送后归档、超长自动分片（默认 1800 字/条）
-- 📎 **附件**（可选）：队列条目带 `file` 绝对路径 → 走 `wechat-channel` 的 `sendMedia`
-  （图片/视频/文件），**先发附件再发正文**；`media_roots` 白名单 + 大小上限防任意文件外发
+- 📎 **附件**（可选，**默认关闭**）：队列条目带 `file` 绝对路径 → 走 `wechat-channel` 的
+  `sendMedia`（图片/视频/文件），**先发附件再发正文**；配了 `media_roots` 白名单才发，
+  白名单 + 大小上限防任意文件外发
 - 📮 **双通道**：可选同时镜像到钉钉企业机器人单聊（微信发不出去时的兜底）
 
 **问答入口（可选，`routes` 与 `fallback` 都留空即关闭）**
@@ -163,10 +164,8 @@ sudo ./deploy/install.sh --root /var/lib/clawbot   # 数据放仓库外（推荐
 ```
 
 `install.sh` 是幂等的：装 npm 依赖、建目录、从模板生成 `config.json`（**不会覆盖已有的**）、
-装并 enable systemd 服务。
-
-⚠️ 例外：**systemd unit 每次都按模板重写**（`sed … > /etc/systemd/system/clawbot-bridge.service`）。
-本地调过 `MemoryMax` / `MemoryHigh` 等参数的话，重跑 `install.sh` 前先备份那个 unit。
+装并 enable systemd 服务。**systemd unit 已存在也保留不动** —— 本地调过的
+`MemoryMax` / `MemoryHigh` 不会被冲回模板值；要按模板重写加 `--force-unit`。
 
 ### 2. 扫码登录
 
@@ -253,8 +252,9 @@ curl -s -X POST http://127.0.0.1:8787/push \
   -d '{"title":"玻璃日盘","text":"见附图","source":"report","file":"/srv/reports/fg.png"}'
 ```
 
-- **白名单**：`media_roots`（默认 `/root/projects/`，**这是本机部署的路径，抄过去记得改**）之外的
-  路径一律拒绝。`/push` 只监听 127.0.0.1，但接口毕竟吃文件路径，不设白名单等于本地任意文件外发
+- **默认关闭**：不配 `media_roots`（或空数组）= 附件关闭，带 `file` 的入队直接 **400 拒绝**。
+  配了才发，且只放行白名单内的路径 —— `/push` 只监听 127.0.0.1，但接口毕竟吃文件路径，
+  不设白名单等于本地任意文件外发，所以公开仓默认不给任何路径
 - **大小上限**：`media_max_mb`（默认 20MB）
 - **毒丸保护**：入队和 flush 各预检一次。flush 时文件已被轮转/删除 → 只跳过附件、正文照发；
   通道故障（发送失败）→ 整批留在 pending 重试（重试只重发附件，不会先漏一遍正文）
@@ -456,7 +456,7 @@ flock -w 600 <lock_file> /bin/bash -c \
 | `send_fail_threshold` | `3` | 连续发送失败多少次后进入退避（见「发送端故障」） |
 | `send_fail_cooldown_sec` | `600` | 退避时长；期间不再尝试发送，用户来消息会立刻解除 |
 | `max_text` | `3800` | 入队正文长度上限，超出截断并附一行截断提示 |
-| `media_roots` | `["/root/projects/"]` | 附件（`file` 字段）允许的本地根目录白名单。**默认值是本机部署路径**，换机器部署务必改 |
+| `media_roots` | `[]`（附件关闭） | 附件（`file` 字段）允许的本地根目录白名单；不配或空数组 = 带 `file` 的入队直接 400 拒绝 |
 | `media_max_mb` | `20` | 单个附件大小上限（MB） |
 | `agent_bin` | `opencode` | 问答路由用的 CLI |
 | `model` | 空 | 传给 `--model`；留空则用 CLI 默认模型 |
@@ -658,7 +658,7 @@ clawbot-bridge/
 │   ├── payload.test.mjs      报文解析回归测试（锁住 "[object Object]" 那个 bug）
 │   └── throttle.test.mjs     节流回归测试（含实录推送序列）
 ├── deploy/
-│   ├── install.sh            一键安装（幂等；systemd unit 每次按模板重写）
+│   ├── install.sh            一键安装（幂等；unit 已存在则保留，`--force-unit` 才重写）
 │   ├── clawbot-bridge.service  systemd 单元模板
 │   └── patch-wechat-channel-aeskey.sh  wechat-channel 出站媒体 aes_key 补丁（npm install 后重跑）
 ├── config.example.json       配置模板（带逐字段说明）

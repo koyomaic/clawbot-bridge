@@ -4,21 +4,25 @@
 #   ./deploy/install.sh                                  # 数据与日志放在仓库目录内
 #   sudo ./deploy/install.sh --root /var/lib/clawbot     # 数据与日志放别处（推荐生产用法）
 #   ./deploy/install.sh --no-systemd                     # 只装依赖 + 建目录 + 生成 config.json
+#   sudo ./deploy/install.sh --force-unit                # systemd unit 已存在时也按模板重写
 #
-# 幂等：重复执行不会覆盖已有的 config.json 与登录凭证。
+# 幂等：重复执行不会覆盖已有的 config.json、登录凭证与 systemd unit
+#       （unit 里本地调过的 MemoryMax 等参数不会被冲掉；要按模板重写加 --force-unit）。
 set -euo pipefail
 
 BRIDGE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BRIDGE_ROOT="$BRIDGE_DIR"
 USE_SYSTEMD=1
+FORCE_UNIT=0
 UNIT_NAME="clawbot-bridge.service"
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --root) BRIDGE_ROOT="$2"; shift 2 ;;
     --no-systemd) USE_SYSTEMD=0; shift ;;
+    --force-unit) FORCE_UNIT=1; shift ;;
     --unit) UNIT_NAME="$2"; shift 2 ;;
-    -h|--help) sed -n '2,9p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,10p' "$0"; exit 0 ;;
     *) echo "未知参数：$1"; exit 2 ;;
   esac
 done
@@ -58,14 +62,23 @@ if [ "$USE_SYSTEMD" = "1" ]; then
       echo "!! 安装 systemd 服务需要 root：sudo $0 --root $BRIDGE_ROOT"
       echo "   （已跳过服务安装，其余步骤完成）"
     else
-      sed -e "s|__BRIDGE_DIR__|$BRIDGE_DIR|g" \
-          -e "s|__BRIDGE_ROOT__|$BRIDGE_ROOT|g" \
-          -e "s|__BRIDGE_CONFIG__|$CFG|g" \
-          -e "s|__BRIDGE_STATE__|$BRIDGE_ROOT/state|g" \
-          "$BRIDGE_DIR/deploy/clawbot-bridge.service" > "$UNIT"
-      systemctl daemon-reload
-      systemctl enable "$UNIT_NAME" >/dev/null 2>&1 || true
-      echo "==> 已安装并 enable $UNIT_NAME"
+      if [ -f "$UNIT" ] && [ "$FORCE_UNIT" != "1" ]; then
+        # 2026-12-16：原来每次都按模板重写 unit，本地调过的 MemoryMax/MemoryHigh
+        # （并发槽放开后必须调大）会被静默冲回模板值。改成默认保留，--force-unit 才重写。
+        echo "==> systemd unit 已存在，保留不动：$UNIT"
+        echo "    （本地改动不会被冲掉；要按模板重写请加 --force-unit）"
+        systemctl daemon-reload
+        systemctl enable "$UNIT_NAME" >/dev/null 2>&1 || true
+      else
+        sed -e "s|__BRIDGE_DIR__|$BRIDGE_DIR|g" \
+            -e "s|__BRIDGE_ROOT__|$BRIDGE_ROOT|g" \
+            -e "s|__BRIDGE_CONFIG__|$CFG|g" \
+            -e "s|__BRIDGE_STATE__|$BRIDGE_ROOT/state|g" \
+            "$BRIDGE_DIR/deploy/clawbot-bridge.service" > "$UNIT"
+        systemctl daemon-reload
+        systemctl enable "$UNIT_NAME" >/dev/null 2>&1 || true
+        echo "==> 已安装并 enable $UNIT_NAME"
+      fi
     fi
   fi
 fi

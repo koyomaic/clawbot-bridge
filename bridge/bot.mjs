@@ -67,12 +67,13 @@ const FLUSH_INTERVAL = (CFG.flush_interval_sec || 60) * 1000;
 const FLUSH_BATCH = CFG.flush_batch || 6;
 
 // 附件（file 字段）允许的本地根目录：/push 只监听 127.0.0.1，但接口毕竟接受文件路径，
-// 不设白名单就等于「本地任意文件外发」。默认放行 /root/projects/（三个研判仓 + 调度器
-// 的报告都在里面），要收窄就在 config.json 配 media_roots。
-const MEDIA_ROOTS = (Array.isArray(CFG.media_roots) && CFG.media_roots.length
-  ? CFG.media_roots
-  : ["/root/projects/"]
-).map((r) => path.resolve(String(r)));
+// 不设白名单就等于「本地任意文件外发」。**默认关闭**：不配 media_roots（或空数组）时
+// MEDIA_ROOTS 为空，一切带 file 的入队直接 400 拒绝 —— 公开仓不该默认放行某一台机器的
+// 路径（2026-12-16 前默认值是 /root/projects/，那是本机部署路径，克隆过去就错了）。
+// 要发附件就在 config.json 里显式配 media_roots（见 config.example.json）。
+const MEDIA_ROOTS = (Array.isArray(CFG.media_roots) ? CFG.media_roots : [])
+  .filter((r) => String(r || "").trim())
+  .map((r) => path.resolve(String(r)));
 const MEDIA_MAX_BYTES = (CFG.media_max_mb || 20) * 1024 * 1024;
 
 // 附件预检：路径在白名单内 + 是普通文件 + 不超限。返回 {ok, abs, err}。
@@ -80,6 +81,9 @@ const MEDIA_MAX_BYTES = (CFG.media_max_mb || 20) * 1024 * 1024;
 function validateMedia(file) {
   const abs = path.resolve(String(file || ""));
   if (!path.isAbsolute(abs)) return { ok: false, abs, err: "not absolute path" };
+  if (!MEDIA_ROOTS.length) {
+    return { ok: false, abs, err: "附件未启用：未配置 media_roots（配了才允许发附件）" };
+  }
   if (!MEDIA_ROOTS.some((r) => abs === r || abs.startsWith(r + path.sep))) {
     return { ok: false, abs, err: `outside media_roots (${MEDIA_ROOTS.join(",")})` };
   }
@@ -871,6 +875,13 @@ async function mirrorDingtalk(title, text, source) {
 async function main() {
   await client.init();
   loadPeer();
+
+  // 附件开关要一眼可见：默认关闭，配了 media_roots 才发（见 MEDIA_ROOTS 注释）。
+  log(
+    MEDIA_ROOTS.length
+      ? `附件已启用，白名单：${MEDIA_ROOTS.join(", ")}（单文件上限 ${Math.round(MEDIA_MAX_BYTES / 1048576)}MB）`
+      : "附件未启用（未配置 media_roots；带 file 的入队会 400 拒绝）",
+  );
 
   const accounts = client.getAccounts();
   if (accounts.length && accounts[0].configured) {
