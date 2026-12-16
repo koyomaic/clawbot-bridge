@@ -601,8 +601,9 @@ client.on("message", async (msg) => {
     return;
   }
 
-  // 多品种一句话 → 命中几条路由就串行跑几条（intent.mjs pickRoutes，带回归测试）。
-  // 回复各自带路由标签（pumpChat 里用 route.label 前缀），用户分得清哪句是谁说的。
+  // 多品种一句话 → 命中几条路由就跑几条（intent.mjs pickRoutes，带回归测试）。
+  // 2026-12-16 用户裁定：给用户的话里**不体现是哪个 agent 在答**（兜底/玻璃/甲醇）。
+  // 路由标签只进日志（`路由 → …` / `回复 …`）与槽登记，排查时看日志即可。
   const routes = pickRoutes(msg.text, ROUTES, FALLBACK);
   if (!routes.length) {
     // 只有「既没命中关键词、又没配 fallback」才会走到这里。
@@ -644,11 +645,11 @@ client.on("message", async (msg) => {
     ? "处理中"
     : wantsRun
       ? "完整跑批中（按 SOP 执行、会写仓库产出，约 10~30 分钟）"
-      : "问答中（转给该仓 agent，只读现有产出，不跑批不改台账，通常 1~3 分钟）";
+      : "问答中（只读现有产出，不跑批不改台账，通常 1~3 分钟）";
   const parallel = multi && CHAT_CONCURRENCY > 1;
   log(`路由 → ${names}（${mode}${multi ? " ×" + routes.length : ""}）：${String(msg.text).slice(0, 60)}`);
   await sendRaw(
-    `收到 → ${names} ${what}${multi ? `，${parallel ? `${routes.length} 仓并行处理` : `${routes.length} 仓排队串行`}` : ""}，跑完${multi ? "分仓逐个" : "直接"}回你。` +
+    `收到，${what}${multi ? `，${parallel ? `${routes.length} 路并行处理` : `${routes.length} 路排队串行`}` : ""}，跑完${multi ? "分几条" : "直接"}回你。` +
       (notes.length ? `\n（${notes.join("；")}）` : "") +
       (!isFallback && !wantsRun ? "\n需要完整跑批请明说，例如「FG 重跑一遍夜盘」。" : ""),
   );
@@ -699,15 +700,19 @@ async function handleChat(item) {
     const secs = Math.round((Date.now() - t0) / 1000);
     const body = (out || "").trim();
     const tag = route.label || route.agent;
+    // 标签只进日志：给用户的话里不体现是哪个 agent 在答（2026-12-16 用户裁定）。
+    // 成功回复原本没有日志行 —— 摘掉标签后必须补一行，否则出问题无从复盘。
+    log(`回复 ${tag}（${item.mode}，退出码 ${code}，用时 ${secs}s）：${body.slice(0, 200).replace(/\s+/g, " ")}`);
     if (code === 124) {
-      await sendRaw(`${tag} 超时被杀（用时 ${secs}s）。问题可以拆小一点再问，或发「状态」看本机负载。`);
+      await sendRaw(`超时被杀（用时 ${secs}s）。问题可以拆小一点再问，或发「状态」看本机负载。`);
     } else if (code !== 0) {
-      await sendRaw(`${tag} 执行失败（退出码 ${code}，用时 ${secs}s）。输出末段：\n${body.slice(-1200) || "(无输出)"}`);
+      await sendRaw(`执行失败（退出码 ${code}，用时 ${secs}s）。输出末段：\n${body.slice(-1200) || "(无输出)"}`);
     } else {
-      await sendRaw(`${tag}（用时 ${secs}s）\n\n${body.slice(-(CFG.reply_tail || 3000)) || "(无输出)"}`);
+      await sendRaw(body.slice(-(CFG.reply_tail || 3000)) || "(无输出)");
     }
   } catch (e) {
-    await sendRaw(`${route.label || route.agent} 处理异常：${String(e?.message || e)}`);
+    log(`处理异常 ${route.label || route.agent}：${String(e?.message || e)}`);
+    await sendRaw(`处理异常：${String(e?.message || e)}`);
   }
 }
 
