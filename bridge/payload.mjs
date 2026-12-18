@@ -14,6 +14,24 @@ function str(v) {
 }
 
 /**
+ * 播报元数据（合约号 / 预测区间 / 预测时间）。
+ *
+ * 只认原生报文里的 `meta` 对象，且每个字段只收字符串或数字：
+ *   · 不认顶层同名字段 —— 钉钉/外部 webhook 里 `at`、`contract` 这类键名很常见
+ *     （`at` 往往是时间戳），认了就等于让外部报文往微信里塞一个假的「预测时间」。
+ *   · 不做任何类型兜底（拒绝 String() 糊过去），非字符串/数字一律当没有。
+ * 真正的校验与渲染在 bridge/push-meta.mjs，这里只负责把形状取出来。
+ */
+function metaOf(doc) {
+  const m = doc && typeof doc.meta === "object" && doc.meta && !Array.isArray(doc.meta) ? doc.meta : {};
+  const pick = (k) => {
+    const v = m[k];
+    return typeof v === "string" || (typeof v === "number" && Number.isFinite(v)) ? v : "";
+  };
+  return { kind: pick("kind"), contract: pick("contract"), band: pick("band"), at: pick("at") };
+}
+
+/**
  * 解析 POST /push 与 POST /dingtalk 的报文。
  *
  * 支持四种形态：
@@ -25,8 +43,10 @@ function str(v) {
  *
  * @param {string} raw 原始请求体
  * @param {string} [defaultSource] 没有 source 字段时用的来源标记
- * @returns {{title: string, text: string, source: string, rejected: string|null}}
+ * @returns {{title: string, text: string, source: string, file: string, meta: object, rejected: string|null}}
  *   rejected 非空表示报文没法解析成文本，调用方应当记日志（不要静默丢弃）。
+ *   meta 是播报元数据（kind/contract/band/at），只来自原生报文的 meta 对象；没有就是全空，
+ *   由 bridge/push-meta.mjs 归一化成「三项不适用」的告警口径。
  */
 export function parsePushPayload(raw, defaultSource = "http") {
   // parsed 与 doc 分开记：JSON.parse("null") 成功但返回 null，
@@ -120,5 +140,5 @@ export function parsePushPayload(raw, defaultSource = "http") {
       rejected: `no text field recognized (msgtype=${str(doc.msgtype) || "-"}, keys=${Object.keys(doc).join(",") || "-"})`,
     };
   }
-  return { title, text, source, file, rejected: null };
+  return { title, text, source, file, meta: metaOf(doc), rejected: null };
 }

@@ -20,9 +20,13 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { greetingRegExp, pickMode, pickRoutes, scopeInstruction } from "./intent.mjs";
+import { greetingRegExp, isFollowUp, isOperatorCommand, isResumeRequest, pickMode, pickRoutes, resumeRequest, scopeInstruction } from "./intent.mjs";
+import { reviewRunIntent } from "./intent-review.mjs";
+import { ChatContext, contextPrompt, routeKey } from "./chat-context.mjs";
+import { AgentOutputParser, JsonlLineReader, briefError, cleanWeChatText, limitReply, limitReplyWithNotice, progressFromEvent } from "./reply.mjs";
 import { parsePushPayload } from "./payload.mjs";
 import { checkThrottle, neverThrottleRegExp } from "./throttle.mjs";
+import { composeBody, degradeIfIncomplete, degradeNote } from "./push-meta.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = process.env.BRIDGE_ROOT || path.resolve(HERE, "..");
@@ -142,6 +146,9 @@ try {
 }
 const throttleSeen = new Map(); // fingerprint -> { at, suppressed }
 let throttledTotal = 0;
+// 声明为「预测」却缺字段、因而被降级成告警口径发出的条数（见 bridge/push-meta.mjs）。
+// 只降级不丢消息，所以这个数不为 0 说明有生产者该补 meta 而没补。
+let degradedTotal = 0;
 
 // ------------------------------------------------------------------ 日志
 function log(...args) {
@@ -195,9 +202,11 @@ function chunkText(s) {
   return out.length ? out : ["(空)"];
 }
 
-async function canReply() {
-  if (!ACCOUNT) return { ok: false, reason: "no_account" };
-  if (!PEER) return { ok: false, reason: "missing_context" };
+async function canReply(target = {}) {
+  const account = target.account || ACCOUNT;
+  const peer = target.peer || PEER;
+  if (!account) return { ok: false, reason: "no_account" };
+  if (!peer) return { ok: false, reason: "missing_context" };
   // 发送端已连续失败 → 先退避。本地 getReplyCapability 查不出这类故障（它仍报可回复），
   // 不退避就是拿着同一个坏上下文每分钟撞一次服务器，日志刷满且通道不会自己恢复。
   if (sendDegraded()) {
@@ -209,19 +218,22 @@ async function canReply() {
     };
   }
   try {
-    const cap = await client.getReplyCapability(ACCOUNT, PEER);
+    const cap = await client.getReplyCapability(account, peer);
     return cap.canReply ? { ok: true } : { ok: false, reason: cap.reason };
   } catch (e) {
     return { ok: false, reason: `err:${e.message}` };
   }
 }
 
-async function sendRaw(text) {
-  if (!ACCOUNT || !PEER) return false;
+async function sendRaw(text, target = {}) {
+  // 问答目标随任务固定，不能因另一位对端随后发消息而改投；播报不传 target，仍用最近上下文。
+  const account = target.account || ACCOUNT;
+  const peer = target.peer || PEER;
+  if (!account || !peer) return false;
   for (const part of chunkText(text)) {
     let r;
     try {
-      r = await client.sendText(ACCOUNT, PEER, part);
+      r = await client.sendText(account, peer, part);
     } catch (e) {
       noteSendFail(String(e?.message || e));
       return false;
@@ -356,7 +368,16 @@ async function flushQueue(reason) {
         fs.renameSync(fp, path.join(SENT, f)); // 坏文件直接归档，别卡住队列
         continue;
       }
-      const body = `${doc.title ? `【${doc.title}】\n` : ""}${doc.text}`;
+      // 每条出站消息都带「合约 / 预测区间 / 预测时间」标准行（bridge/push-meta.mjs）：
+      // 预测类必须是真实值，告警/状态类缺项如实写「不适用」，永远不编造。
+      // 声明为预测却缺项的条目只降级、不丢弃 —— 正文前加 ⚠ 说明缺了什么。
+      const { meta: docMeta, missing, degraded } = degradeIfIncomplete(doc.meta);
+      if (degraded) {
+        degradedTotal++;
+        log(`降级 ${f}（${doc.source || "-"}）：声明为预测但缺少 ${missing.join("/")}，按「不适用」发送`);
+      }
+      const docText = degraded ? `${degradeNote(missing)}\n${doc.text ?? ""}` : doc.text ?? "";
+      const body = composeBody({ title: doc.title, text: docText }, docMeta);
       // 附件先发、正文后发：附件失败 → break 整批留在 pending 重试（重试只会重发附件，
       // 不会先漏一遍正文再重来）。本地预检不过（附件没了）→ 跳过附件只发正文，别卡队列。
       if (doc.file) {
@@ -402,6 +423,31 @@ let busy = 0;
 const CHAT_CONCURRENCY = Math.max(1, Number(CFG.chat_concurrency) || LOCK_SLOTS);
 // 问答队列：兜底会接住所有消息，所以并发提问是常态 —— 排队处理，而不是回「稍后再问」
 const chatQueue = [];
+const runningItems = new Set();
+const activeRouteKeys = new Set(); // 同一路由串行，避免两个进程同时续写同一个 OpenCode session
+let CHAT_CONTEXT = null;
+let CONTEXT_ERROR = "";
+try {
+  CHAT_CONTEXT = new ChatContext(path.join(ROOT, "data", "chat-context.sqlite"), {
+    windowMs: (CFG.session_window_sec || 1800) * 1000,
+    exclusive: true,
+  });
+} catch (e) {
+  CONTEXT_ERROR = String(e?.message || e);
+  if (e?.code === "BRIDGE_INSTANCE_LOCKED") {
+    console.error(`[bridge] 拒绝启动第二个桥实例：${CONTEXT_ERROR}`);
+    process.exit(1);
+  }
+  console.error(`[bridge] 问答持久化不可用，播报继续运行：${CONTEXT_ERROR}`);
+}
+process.once("exit", () => { try { CHAT_CONTEXT?.close(); } catch {} });
+// 只清理真正的路由名和内部 agent ID；普通匹配词（玻璃、纯碱等）可能是正文内容。
+const REPLY_LABELS = [...ROUTES, FALLBACK].filter(Boolean).flatMap((r) => [r.label, r.agent]);
+const PROGRESS_AFTER_MS = (CFG.progress_after_sec || 180) * 1000;
+const REPLY_MAX = CFG.reply_max || CFG.reply_tail || 3000;
+// 限制子进程事件与答复在桥内的驻留量；最终 3000 字限制不应等到进程退出后才生效。
+const AGENT_EVENT_MAX_BYTES = Math.max(65536, Number(CFG.agent_event_max_bytes) || 1048576);
+const AGENT_TEXT_MAX_CHARS = Math.max(4096, Number(CFG.agent_text_max_chars) || 131072);
 // 「不支持语音/表情」这句提示的最近一次发出时刻：10 分钟内不重复，
 // 免得用户连发表情，提示本身变成新的刷屏
 let lastNontextAckAt = 0;
@@ -427,6 +473,10 @@ const CHAT_SUFFIX =
 - 若这个问题必须靠跑批才能给准确答案：先明说「需要跑批才准，该跑哪一步」，
   再基于现有数据给出你能给的最好回答，并标注数据时点，**不要擅自开跑**
 - 中文；结论给人话 + 裸数字；数据缺失或过期显式披露时点；不要编造；800 字以内
+- 只输出最终答案，第一句就是结论；不要写「我查了」「找到了」「接下来」等过程旁白
+- 一条消息只答当前问题，不顺带扩大范围；顺带发现的问题最多列成一条待办
+- 微信纯文本：不用 Markdown 标题、星号、反引号或 Markdown 表格
+- 直接对用户说「你」，不要称「用户」，不要自报助手/agent 名称，不暴露会话、工具等内部术语
 `;
 
 const RUN_SUFFIX =
@@ -436,17 +486,30 @@ const RUN_SUFFIX =
 - 仍然**不要 git commit / git push**（归档由外层调度器统一负责）
 - 完成后回复：结论 + 关键数字 + 产出文件路径 + 任何降级/FAIL/争议披露
 - 中文；800 字以内，不要贴长表格或大段日志
+- 只输出最终答案，第一句就是结论，不发过程旁白；直接对用户说「你」
+- 微信纯文本，不自报助手/agent 名称，不暴露会话、工具等内部术语
 `;
 
 const FALLBACK_SUFFIX =
   CFG.fallback_suffix ||
-  "要求：中文；结论给人话 + 裸数字；你实际做了什么动作（改了哪个文件、跑了什么命令、提交了什么）要交代清楚；查不到或跑失败照实说并给出试过的路径，不要编造；默认 800 字以内（微信聊天，别贴长表格/代码块）。\n";
+  `【兜底边界 B（2026-12-17 用户裁定）】
+- 先分清意图：提问只读作答并给方案，不改代码/配置/数据，不重启服务，不扩大成执行任务
+- 明确指令直接动手，不二次确认；一条消息只办这一件事，办完汇报，顺带发现的问题列为待办
+- 重启或停服务、改定时任务、提交或推送代码、删文件：必须能在本轮或此前对话中找到用户明确授权；没有就只给方案，不执行。已有明确授权时不再反问
+- 你实际做了什么动作（改了哪个文件、跑了什么命令）一句话交代；查不到或失败照实说，不编造
+- 只输出最终答案，第一句就是结论；不写过程旁白，不称「用户」，直接说「你」
+- 不自报助手/agent 名称，不暴露会话、工具等内部术语；微信纯文本，不用 Markdown 标记
+- 默认 800 字以内，一条消息只办一件事
+`;
 
-function runAgent(route, userText, mode = "chat", scope = null) {
+const LOCK_NOT_STARTED_MARKERS = new Set([
+  "slot-run: launch-state=not-started",
+  "lock-run: launch-state=not-started",
+]);
+
+function runAgent(route, userText, mode = "chat", scope = null, opts = {}) {
   return new Promise((resolve) => {
     const promptFile = path.join("/tmp", `clawbot-prompt-${Date.now()}-${Math.random().toString(16).slice(2, 8)}.md`);
-    // 兜底助手不受「问答/跑批」区分约束（用户裁定：兜底全权限、啥也不禁）；
-    // 业务路由默认问答模式，只有命中 run_pattern 才走跑批模式
     const suffix =
       route.prompt_suffix ||
       (route === FALLBACK
@@ -458,22 +521,21 @@ function runAgent(route, userText, mode = "chat", scope = null) {
       (mode === "run" ? route.run_timeout || CFG.run_timeout : route.chat_timeout) ||
       (mode === "run" ? 2700 : CHAT_TIMEOUT);
     const model = route.model || CFG.model;
-    // scope：多路由扇出时的分仓说明（intent.mjs scopeInstruction，带测试）。
-    // 放在用户消息**前面**——它是「答什么/不答什么」的先决约束，比消息本身优先。
     const scopeBlock = scope ? `${scope}\n\n` : "";
+    const historyBlock = contextPrompt(opts.history || []);
     fs.writeFileSync(
       promptFile,
-      (CFG.prompt_prefix || "用户在即时通讯里问：\n\n") + scopeBlock + userText + "\n\n" + suffix,
+      (CFG.prompt_prefix || "用户在即时通讯里问：\n\n") + historyBlock + scopeBlock + userText + "\n\n" + suffix,
+      { mode: 0o600, flag: "wx" },
     );
     const title = mode === "run" ? `${route.label || "chat"}·跑批` : route.label || "chat";
+    const sessionArg = opts.sessionId ? `--session ${JSON.stringify(opts.sessionId)} ` : "";
     const inner =
-      `cd ${JSON.stringify(route.repo)} && timeout ${timeout} ${AGENT_BIN} run ` +
-      `--agent ${route.agent} --auto --archived --standalone ` +
+      `cd ${JSON.stringify(route.repo)} && timeout --kill-after=10s ${timeout} ${AGENT_BIN} run ` +
+      `--format json --agent ${route.agent} --auto --archived --standalone ` +
+      sessionArg +
       (model ? `--model ${model} ` : "") +
       `--title ${JSON.stringify(title)} "$(cat ${promptFile})"`;
-    // 等槽默认 10 分钟：3 路槽全占时排队等一个空位，比直接失败更符合「不拒答」。
-    // 槽制走 bridge/slot-run.sh（与 cron 跑批共用 locks/slot-N.lock）；
-    // 单锁制保留旧 flock 路径（lock_slots=1 或未配置的部署）。
     const child =
       SLOT_DIR
         ? spawn(
@@ -489,25 +551,136 @@ function runAgent(route, userText, mode = "chat", scope = null) {
             { env: { ...process.env, PYTHONIOENCODING: "utf-8" } },
           )
         : spawn(
-            "flock",
-            ["-w", String(CFG.lock_wait_sec || 600), LOCK_FILE, "/bin/bash", "-c", inner],
+            "/bin/bash",
+            [
+              path.join(HERE, "lock-run.sh"),
+              LOCK_FILE,
+              String(CFG.lock_wait_sec || 600),
+              String(title),
+              inner,
+            ],
             { env: { ...process.env, PYTHONIOENCODING: "utf-8" } },
           );
-    let out = "";
-    child.stdout.on("data", (d) => (out += d.toString()));
-    child.stderr.on("data", (d) => (out += d.toString()));
+    let stderr = "";
+    let sawEvent = false;
+    let observedSessionId = opts.sessionId || "";
+    const parser = new AgentOutputParser({ maxTextChars: AGENT_TEXT_MAX_CHARS });
+    const consumeEvent = (line) => {
+      const event = parser.push(line);
+      if (!event) return;
+      const foundSession = event.sessionID || event.part?.sessionID || "";
+      if (foundSession && !observedSessionId) {
+        observedSessionId = foundSession;
+        try { opts.onSession?.(foundSession); } catch {}
+      }
+      if (!sawEvent) {
+        sawEvent = true;
+        try { opts.onProgress?.("理解问题"); } catch {}
+      }
+      const progress = progressFromEvent(event);
+      if (progress) {
+        try { opts.onProgress?.(progress); } catch {}
+      }
+    };
+    const lineReader = new JsonlLineReader(consumeEvent, { maxBytes: AGENT_EVENT_MAX_BYTES });
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => {
+      // JSON 事件会带完整工具输出，逐行解析后立刻释放原始数据，只留有界答复和进度摘要。
+      // 单条事件过大时丢弃到下一换行，不把超长 stdout 重新拼回内存。
+      lineReader.push(chunk);
+    });
+    child.stderr.on("data", (chunk) => {
+      stderr = (stderr + chunk).slice(-262144);
+    });
     child.on("close", (code) => {
+      lineReader.finish();
+      if (lineReader.droppedLines) log(`跳过 ${lineReader.droppedLines} 条超大 JSONL 事件（>${AGENT_EVENT_MAX_BYTES} 字节）`);
       try { fs.unlinkSync(promptFile); } catch {}
-      resolve({ code, out });
+      resolve({ code, parsed: parser.result({ interrupted: code !== 0 }), stderr, sessionId: observedSessionId, droppedLines: lineReader.droppedLines });
     });
     child.on("error", (e) => {
+      lineReader.finish();
       try { fs.unlinkSync(promptFile); } catch {}
-      resolve({ code: -1, out: String(e.message || e) });
+      resolve({ code: -1, parsed: parser.result({ interrupted: true }), stderr: String(e.message || e), sessionId: observedSessionId, droppedLines: lineReader.droppedLines });
     });
   });
 }
 
-async function handleCommand(text) {
+function isLockNotStarted(code, body, stderr) {
+  // 75 也可能是 agent 自己的退出码；只有单锁/多槽包装脚本独占写出的等锁标记才能证明未启动。
+  const lines = String(stderr || "").split(/\r?\n/);
+  return code === 75 && !body && lines.some((line) => LOCK_NOT_STARTED_MARKERS.has(line));
+}
+
+function elapsedText(from) {
+  const secs = Math.max(0, Math.round((Date.now() - Number(from || Date.now())) / 1000));
+  if (secs < 60) return `${secs} 秒`;
+  return `${Math.floor(secs / 60)} 分 ${secs % 60} 秒`;
+}
+
+function taskSummary(text) {
+  const s = String(text || "").replace(/\s+/g, " ").trim();
+  return s.length > 36 ? `${s.slice(0, 36)}…` : s;
+}
+
+// 从入队开始计时：同一路由上一条跑很久时，后一条虽然在排队，也不能无声等过 3 分钟。
+function sendAutomaticProgress(item) {
+  if (item.finishing || item.progressSent) return;
+  item.progressSent = true;
+  const started = Boolean(item.startedAt);
+  const elapsed = elapsedText(started ? item.startedAt : item.enqueuedAt);
+  const stage = started ? `目前正在${item.lastStep || "处理中"}` : "目前还在排队等执行空档";
+  const pending = sendRaw(
+    `还没办完：${taskSummary(item.text)}。已${started ? "处理" : "等待"} ${elapsed}，${stage}；完成后直接回你。`,
+    { peer: item.peer, account: item.account },
+  ).catch((e) => log("进度提示发送异常", String(e)));
+  item.progressPromise = pending;
+  pending.finally(() => {
+    if (item.progressPromise === pending) item.progressPromise = null;
+  });
+}
+
+// 终答与已开始的自动进度串行；finishing 先落旗，阻止 timer 竞态再发一条过期进度。
+async function deliverChatReply(item, text) {
+  item.finishing = true;
+  if (item.progressTimer) clearTimeout(item.progressTimer);
+  if (item.progressPromise) await item.progressPromise;
+  return sendRaw(text, { peer: item.peer, account: item.account });
+}
+
+function progressReply(peer) {
+  const current = [...runningItems].find((item) => item.peer === peer);
+  const queued = chatQueue.filter((item) => item.peer === peer);
+  if (current) {
+    return (
+      `还没办完：${taskSummary(current.text)}。已处理 ${elapsedText(current.startedAt)}，` +
+      `目前正在${current.lastStep || "处理中"}。` +
+      (queued.length ? `后面还有 ${queued.length} 项排队。` : "完成后直接回你。")
+    );
+  }
+  if (queued.length) {
+    return `还没开始：${taskSummary(queued[0].text)}。当前有 ${queued.length} 项排队，轮到就处理。`;
+  }
+  const last = CHAT_CONTEXT?.latest(peer);
+  if (last) {
+    if (last.delivered === false) {
+      return last.status === "success"
+        ? `上一项已处理完，但答复没有成功发到微信：${taskSummary(last.text)}。你发「继续」，我只重述已有结果，不重复执行。`
+        : `上一项的处理结果也没有成功发到微信：${taskSummary(last.text)}。你发「继续」就接着处理。`;
+    }
+    if (last.status === "partial" || last.status === "interrupted") {
+      return `上一项在中断前已把已有内容发你：${taskSummary(last.text)}。你发「继续」就接着办。`;
+    }
+    if (last.status === "failed") {
+      return `上一项没办成：${taskSummary(last.text)}。你发「继续」就重新排队。`;
+    }
+    return `上一项已办完，答复已发：${taskSummary(last.text)}。`;
+  }
+  return "现在没有正在处理的任务。";
+}
+
+async function handleCommand(text, peer, account) {
   const t = String(text || "").trim();
 
   if (GREETING.test(t)) {
@@ -515,16 +688,20 @@ async function handleCommand(text) {
     const hhmm = new Date().toLocaleTimeString("zh-CN", { hour12: false });
     return (
       (CFG.greeting_ack ||
-        `收到（${hhmm}），播报上下文已刷新，接下来 24 小时内的定时播报都能发给你。`) +
+        `收到（${hhmm}），播报回复上下文已刷新，待发的播报会继续尝试投递。`) +
       (pend ? `\n当前还有 ${pend} 条待补发，正在发。` : "")
     );
+  }
+
+  if (/^(进度|搞定了吗|搞定了没|好了吗|完成了吗|办好了吗|办好了没|怎么样了|做的怎么样了|做得怎么样了)[？?！!。.\s]*$/i.test(t)) {
+    return progressReply(peer);
   }
 
   if (/^(状态|status|队列)$/i.test(t)) {
     const pend = fs.readdirSync(PENDING).filter((f) => f.endsWith(".json")).length;
     const sentN = fs.readdirSync(SENT).filter((f) => f.endsWith(".json")).length;
     const holders = lockHolders();
-    const cap = await canReply();
+    const cap = await canReply({ peer, account });
     const okMs = lastSendOkMs();
     const lastOk = okMs
       ? localStamp(new Date(okMs)).text
@@ -538,19 +715,24 @@ async function handleCommand(text) {
   }
 
   if (/^(帮助|help|菜单)$/i.test(t)) {
-    const lines = [CFG.help_header || "可用指令：", "· 状态 —— 账户/上下文/队列/锁/内存"];
+    const lines = [
+      CFG.help_header || "可用指令：",
+      "· 状态 —— 账户/上下文/队列/锁/内存",
+      "· 进度 / 搞定了吗 —— 当前任务办到哪一步",
+      "· 继续 —— 续办未完成任务；无会话且不能确认未启动的跑批会要求再次确认",
+    ];
     for (const r of ROUTES) {
       lines.push(`· ${(r.match || []).join("/")} —— ${r.label || r.agent}（例：「${(r.match || [])[0]} ${CFG.help_example_suffix || "现在怎么看"}」）`);
     }
     if (!ROUTES.length) lines.push("（未配置问答路由，本桥只做播报）");
     if (FALLBACK) {
       lines.push(
-        `· 其他任何问题 —— ${FALLBACK.label || FALLBACK.agent}（服务器状态、查日志、跑命令、通用问答都能接，不会拒答）`,
+        "· 其他任何问题 —— 服务器状态、查日志、跑命令、通用问答都能接，不会拒答",
       );
     }
     if (ROUTES.length) {
       lines.push(
-        "\n说明：问品种问题默认走**问答**——只读当天/最近的产出作答，不改台账、不跑 SOP，1~3 分钟；" +
+        "\n说明：问品种问题默认走问答——只读当天/最近的产出作答，不改台账、不跑 SOP，1~3 分钟；" +
           "要跑完整日度流程请明说，例如「FG 重跑一遍夜盘」「MA 出一下今天的卡」。",
       );
     }
@@ -561,8 +743,199 @@ async function handleCommand(text) {
   return null;
 }
 
+// ------------------------------------------------------------------ 持久化任务与续办
+function routeForTurn(turn) {
+  // 持久化 route 只用于审计和重建文字边界，绝不能在被配置删除后继续提供可执行 repo/agent。
+  // 运行中的内存任务没有单独 routeKey 字段，可从当前 route 计算后再与现配置核对。
+  const key = turn.routeKey || routeKey(turn.route);
+  return [...ROUTES, FALLBACK].filter(Boolean).find((route) => routeKey(route) === key) || null;
+}
+
+function newTask({ peer, account, route, text, promptText = text, mode, scope = null, groupId, resume = null }) {
+  const group = groupId || `${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+  return {
+    id: `${group}-${Math.random().toString(16).slice(2, 10)}`,
+    groupId: group,
+    peer,
+    account,
+    route,
+    text,
+    promptText,
+    resumeSessionId: resume?.sessionId || "",
+    resumed: Boolean(resume),
+    launchState: "",
+    originalTaskId: resume?.taskId || "",
+    mode,
+    scope,
+    enqueuedAt: Date.now(),
+    startedAt: 0,
+    lastStep: "等待执行空档",
+    progressSent: false,
+    sessionId: resume?.sessionId || "",
+  };
+}
+
+function queueTasks(items, supersedeTurns = []) {
+  if (!CHAT_CONTEXT) throw new Error(CONTEXT_ERROR || "问答持久化不可用");
+  // 先持久化，再回执、再入内存队列；任何一步崩溃都不会出现“已受理但无记录”。
+  CHAT_CONTEXT.accept(items.map((item) => ({ ...item, taskId: item.id })), supersedeTurns.filter(Boolean));
+  for (const item of items) {
+    item.progressTimer = setTimeout(() => sendAutomaticProgress(item), PROGRESS_AFTER_MS);
+    chatQueue.push(item);
+  }
+}
+
+function activeTasks(peer) {
+  return [...runningItems, ...chatQueue].filter((item) => item.peer === peer)
+    .sort((a, b) => b.enqueuedAt - a.enqueuedAt);
+}
+
+// 同一联系人的整个续办流程互斥，覆盖候选读取、补发等待、接替落库和回执。
+// 只靠 SQLite 约束虽能挡住重复 successor，却会让第二条「继续」收到误导性的存储异常。
+const resumeLocks = new Map();
+async function withResumeLock(peer, fn) {
+  const previous = resumeLocks.get(peer) || Promise.resolve();
+  const current = previous.catch(() => {}).then(fn);
+  resumeLocks.set(peer, current);
+  try {
+    return await current;
+  } finally {
+    if (resumeLocks.get(peer) === current) resumeLocks.delete(peer);
+  }
+}
+
+const OPERATION_SCOPE = "【本条含调度或操作请求】只办理调度/操作部分，不要替业务仓执行跑批，也不要代答品种研判；若原话还包含业务跑批，请提示用户单独发送该跑批指令。";
+
+function scopeForRecovery(turn, route) {
+  // 新记录必须原样继承，尤其不能因为同组只剩一个未完成分支就清空分仓/操作边界。
+  if (turn.scope) return turn.scope;
+  // 旧记录没存 scope 时，混合调度/操作请求按最保守边界恢复，不能放大成业务跑批授权。
+  if (isOperatorCommand(turn.text)) return OPERATION_SCOPE;
+  const family = CHAT_CONTEXT.taskFamily(turn);
+  const currentKey = routeKey(route);
+  const seen = new Set([currentKey]);
+  const others = [];
+  const addOther = (original, fallbackLabel = "原任务的其他分仓") => {
+    const key = routeKey(original);
+    if (seen.has(key)) return;
+    seen.add(key);
+    others.push(original?.label || original?.agent || fallbackLabel);
+  };
+  // 从原任务组的全部路由推导，包含已经成功送达的分支；不能只看本次剩余分支。
+  for (const item of family) {
+    if (item.taskId !== turn.taskId) addOther(routeForTurn(item) || item.route);
+  }
+  // 更旧的记录可能没有 groupId，只剩一个分支。原话中仍能识别的其他路由只用于重建文字边界，
+  // 不提供任何可执行 repo/agent；这样至少不会把别的品种误当成本分支的职责。
+  for (const original of pickRoutes(turn.text, ROUTES, null)) addOther(original);
+  return others.length ? scopeInstruction(route.label || route.agent, others) : null;
+}
+
+function recoveryOptions(turn, route) {
+  const family = CHAT_CONTEXT?.taskFamily(turn) || [turn];
+  const originalRoutes = new Set(family.map((item) => item.routeKey || routeKey(item.route)));
+  for (const original of pickRoutes(turn.text, ROUTES, null)) originalRoutes.add(routeKey(original));
+  return {
+    isFallback: routeKey(route) === routeKey(FALLBACK || {}),
+    runPattern: CFG.run_pattern,
+    route,
+    // 无 groupId 的旧记录无法证明原消息是不是多路由，必须始终逐子句识别授权。
+    // 单路由旧话如「FG 重跑一遍」仍可恢复；无边界的「再跑」则保守降级为只读。
+    multi: originalRoutes.size > 1 || !turn.groupId,
+  };
+}
+
+function modeForRecovery(turn, route) {
+  if (turn.mode === "run" || turn.mode === "chat") return turn.mode;
+  // 旧记录缺 mode 时必须按原路由、原任务组逐子句恢复，不能只扫描剩余未完成分支。
+  return pickMode(turn.text, recoveryOptions(turn, route));
+}
+
+async function handleResume(target, peer, requestText = "继续") {
+  const active = activeTasks(peer);
+  if (active.length) {
+    await sendRaw(progressReply(peer), target);
+    return;
+  }
+  if (!CHAT_CONTEXT) {
+    await sendRaw("问答暂时无法续办：持久化存储异常。播报不受影响，请稍后再试。", target);
+    return;
+  }
+  const candidates = CHAT_CONTEXT.resumableGroup(peer);
+  if (!candidates.length) {
+    const previous = CHAT_CONTEXT.latest(peer);
+    await sendRaw(previous ? `上一项已办完：${taskSummary(previous.text)}。有新问题或新任务请直接说。` : "现在没有需要续办的任务。", target);
+    return;
+  }
+
+  // 成功但未送达：只补发持久化的原答复，绝不再次调用 agent。
+  for (const turn of candidates.filter((item) => item.status === "success" && !item.delivered)) {
+    const delivered = await sendRaw(turn.answer, { peer, account: turn.account || target.account });
+    CHAT_CONTEXT.markDelivered(turn.taskId, delivered);
+    if (!delivered) log(`续办补发仍未送达（task=${turn.taskId}）`);
+  }
+
+  const unfinished = candidates.filter((item) => ["partial", "failed", "interrupted"].includes(item.status));
+  if (!unfinished.length) return;
+  const routes = unfinished.map(routeForTurn);
+  if (routes.some((route) => !route)) {
+    await sendRaw("上一项任务的路由已不在当前配置里，为避免接错任务，没有自动续办。请把原需求重新发一次。", target);
+    return;
+  }
+  const plans = unfinished.map((turn, index) => {
+    const route = routes[index];
+    const restored = { ...turn, mode: modeForRecovery(turn, route) };
+    const resumed = resumeRequest(requestText, restored, recoveryOptions(turn, route));
+    return { turn, route, resumed };
+  });
+  const blocked = plans.filter((plan) => plan.resumed?.needsRestartConfirmation);
+  if (blocked.length) {
+    await sendRaw(
+      `有 ${blocked.length} 项跑批没有保存可续接会话，且已经启动或无法确认是否启动，可能已有部分执行。` +
+        "为避免重复操作，我没有从头重跑。请核对已有产出；确认允许从头重跑后，发「确认从头重跑」。",
+      target,
+    );
+    return;
+  }
+  if (plans.some((plan) => !plan.resumed)) {
+    await sendRaw("上一项任务状态已经变化，这次没有续办。请再发一次「继续」获取最新状态。", target);
+    return;
+  }
+  const groupId = `${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+  const items = plans.map(({ turn, route, resumed }) => newTask({
+    peer,
+    account: target.account,
+    route,
+    text: resumed.text,
+    promptText: resumed.promptText,
+    mode: resumed.mode,
+    scope: scopeForRecovery(turn, route),
+    groupId,
+    resume: { ...resumed, taskId: turn.taskId },
+  }));
+  try {
+    queueTasks(items, unfinished);
+  } catch (e) {
+    log("续办任务落库失败", String(e?.message || e));
+    await sendRaw(
+      e?.code === "RESUME_SUPERSEDE_CONFLICT"
+        ? "上一项任务刚被另一次续办接替，这次没有重复执行。发「进度」可查看当前处理状态。"
+        : "续办暂时无法受理：任务存储异常。没有重新执行原任务，请稍后再试。",
+      target,
+    );
+    return;
+  }
+  await sendRaw(`收到，继续处理尚未完成的 ${items.length} 项；已完成的答复只补发，不重复执行。完成后直接回你。`, target);
+  pumpChat().catch((e) => log("pumpChat 异常", String(e)));
+}
+
 // ------------------------------------------------------------------ 消息入口
+// client.start() 期间可能立刻收到消息；先等 SQLite 完成 running/queued 恢复，
+// 否则一条抢先到达的「继续」会看到旧 running 状态并误判为无需续办。
+let finishRecovery;
+const recoveryBarrier = new Promise((resolve) => { finishRecovery = resolve; });
 client.on("message", async (msg) => {
+  await recoveryBarrier;
   if (!msg) return;
   // 上下文刷新必须放在 msg.text 判断**之前**（2026-12-04 设计修正）：
   // 旧版第一行 `if (!msg || !msg.text) return;` 意味着一条语音/表情不但零回复，
@@ -570,6 +943,7 @@ client.on("message", async (msg) => {
   // 当天全部播报就跟着陪葬，且没有任何提示。非文本消息照样携带新的 contextToken。
   if (msg.from) savePeer(msg.from, msg.accountId);
   if (msg.accountId) ACCOUNT = msg.accountId;
+  const target = { peer: msg.from || PEER, account: msg.accountId || ACCOUNT };
   const isText = Boolean(msg.text);
 
   if (isText) {
@@ -594,68 +968,130 @@ client.on("message", async (msg) => {
       await sendRaw(
         CFG.nontext_reply ||
           "收到——语音/表情我读不了，只支持文字消息。发「帮助」看可用指令与关键词。",
+        target,
       );
     }
     return;
   }
 
-  const cmd = await handleCommand(msg.text);
+  const peer = target.peer || "default";
+  const cmd = await handleCommand(msg.text, peer, target.account);
   if (cmd) {
-    await sendRaw(cmd);
+    await sendRaw(cmd, target);
     return;
   }
 
-  // 多品种一句话 → 命中几条路由就跑几条（intent.mjs pickRoutes，带回归测试）。
-  // 2026-12-16 用户裁定：给用户的话里**不体现是哪个 agent 在答**（兜底/玻璃/甲醇）。
-  // 路由标签只进日志（`路由 → …` / `回复 …`）与槽登记，排查时看日志即可。
-  const routes = pickRoutes(msg.text, ROUTES, FALLBACK);
-  if (!routes.length) {
-    // 只有「既没命中关键词、又没配 fallback」才会走到这里。
-    // 配了 fallback 就永远有兜底，不会拒答。
-    log("无路由且未配置 fallback，回退提示");
+  if (isResumeRequest(msg.text)) {
+    await withResumeLock(peer, () => handleResume(target, peer, String(msg.text)));
+    return;
+  }
+
+  // 多品种逐路由授权；调度操作只交 fallback，不把它暗含成业务仓跑批授权。
+  let operatorCommand = isOperatorCommand(msg.text);
+  const businessRoutes = pickRoutes(msg.text, ROUTES, null);
+  if (operatorCommand && !FALLBACK) {
+    // 混合调度/操作消息不能因缺少兜底而降级给业务仓，更不能把其中暗含的跑批子句当成独立授权。
+    log("调度/操作请求缺少兜底通道，未交业务路由执行");
     await sendRaw(
-      CFG.unrouted_reply ||
-        "本桥未配置兜底助手，没认出该交给谁处理。发「帮助」看可用关键词与指令。",
+      "这条包含调度或操作请求，但当前没有对应的办理通道。我没有交给业务仓，也没有执行跑批；请把品种问题或跑批需求单独发送。",
+      target,
     );
     return;
   }
-  // 排队，不拒答：内存不足、锁被占用都只是「会慢」，不构成拒绝回答的理由
-  const isFallback = routes.length === 1 && routes[0] === FALLBACK;
-  // 默认问答模式；只有用户明确说要跑（命中 run_pattern）才拉起完整跑批
-  const mode = pickMode(msg.text, { isFallback, runPattern: CFG.run_pattern });
-  const wantsRun = mode === "run";
-  const multi = routes.length > 1;
-  for (const route of routes) {
-    // 多路由扇出：每个 agent 只答自己那仓（scopeInstruction 见 intent.mjs）——
-    // 实测各仓 agent 的工具腿都能查全市场行情，不限定就会两边都答双仓，
-    // 用户收到一半重复内容
-    const scope = multi
-      ? scopeInstruction(
-          route.label || route.agent,
-          routes.filter((r) => r !== route).map((r) => r.label || r.agent),
-        )
-      : null;
-    chatQueue.push({ route, text: String(msg.text), mode, scope });
+  const active = activeTasks(peer);
+  const previous = active[0] || CHAT_CONTEXT?.latest(peer) || null;
+  let routes = operatorCommand && FALLBACK ? [FALLBACK] : [...businessRoutes];
+  let inherited = false;
+  if (!routes.length && isFollowUp(msg.text) && previous) {
+    const restored = routeForTurn(previous);
+    if (restored) {
+      routes = [restored];
+      inherited = true;
+    }
   }
-  const pos = chatQueue.length;
+  if (!routes.length && FALLBACK) routes = [FALLBACK];
+  if (!routes.length) {
+    log("无路由且未配置 fallback，回退提示");
+    await sendRaw(
+      CFG.unrouted_reply || "本桥未配置兜底助手，没认出该交给谁处理。发「帮助」看可用关键词与指令。",
+      target,
+    );
+    return;
+  }
+  let multi = routes.length > 1;
+  let isFallback = routes.length === 1 && routeKey(routes[0]) === routeKey(FALLBACK || {});
+  let modes = routes.map((route) => pickMode(msg.text, { isFallback, runPattern: CFG.run_pattern, route, multi }));
+  const reviewCandidates = routes.flatMap((route, index) =>
+    modes[index] === "run" ? [{ id: `r${index}`, label: route.label || route.agent }] : []
+  );
+  // 不再扩充中文同义词枚举。规则初筛出的疑似跑批交给兜底模型按整句语义复核；
+  // 模型只能降级候选，不能把原本 chat 的路由升级成 run。异常/超时/非法输出全部只读。
+  if (!operatorCommand && !isFallback && CFG.intent_review !== false && reviewCandidates.length) {
+    let decision = null;
+    try {
+      decision = await reviewRunIntent(String(msg.text), reviewCandidates, {
+        route: FALLBACK,
+        agentBin: AGENT_BIN,
+        model: FALLBACK?.model || CFG.model,
+        timeoutSec: CFG.intent_review_timeout || 20,
+      });
+    } catch (e) {
+      // 分类器自身异常（例如临时文件不可写）也只能失去跑批授权，不能中断后按规则结果继续跑。
+      log("模型意图复核异常，疑似跑批全部按只读问答处理", String(e?.message || e));
+    }
+    if (!decision) {
+      log("模型意图复核不可用，疑似跑批全部按只读问答处理");
+      modes = modes.map(() => "chat");
+    } else if (decision.operator) {
+      operatorCommand = true;
+      routes = [FALLBACK];
+      multi = false;
+      isFallback = true;
+      modes = ["chat"];
+      log("模型识别出混合操作请求，转交兜底且不下发业务跑批");
+    } else {
+      const allowed = new Set(decision.runRouteIds);
+      modes = modes.map((mode, index) => mode === "run" && allowed.has(`r${index}`) ? "run" : "chat");
+    }
+  }
+  const groupId = `${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+  const items = routes.map((route, index) => {
+    const mode = modes[index];
+    const scope = operatorCommand && businessRoutes.length
+      ? OPERATION_SCOPE
+      : multi
+        ? scopeInstruction(route.label || route.agent, routes.filter((_, i) => i !== index).map((r) => r.label || r.agent))
+        : null;
+    return newTask({ peer, account: target.account, route, text: String(msg.text), mode, scope, groupId });
+  });
+  try {
+    queueTasks(items);
+  } catch (e) {
+    log("新任务落库失败", String(e?.message || e));
+    await sendRaw("问答暂时无法受理：任务存储异常。没有启动任何任务，播报不受影响，请稍后再试。", target);
+    return;
+  }
+  if (inherited) log(`追问继承上一轮路由：${(previous.routeKey || routeKey(previous.route)).replace("\n", " / ")}`);
+  const ahead = Math.max(0, busy + chatQueue.length - routes.length);
   const mem = memAvailableKB();
   const holders = lockHolders();
   const notes = [];
-  if (pos > 1) notes.push(`前面还有 ${pos - 1} 条在处理`);
+  if (ahead > 0) notes.push(`前面还有 ${ahead} 项在处理`);
   if (mem < MIN_MEM_KB) notes.push(`本机可用内存只剩 ${Math.round(mem / 1024)}MB，会偏慢`);
   if (holders.length) notes.push(`跑批槽被占：${holders.join("、")}，要排队等空槽`);
   const names = routes.map((r) => r.label || r.agent).join(" + ");
+  const wantsRun = items.some((item) => item.mode === "run");
   const what = isFallback
-    ? "处理中"
+    ? operatorCommand ? "办理中（预计 3~10 分钟）" : "处理中（通常 1~3 分钟）"
     : wantsRun
-      ? "完整跑批中（按 SOP 执行、会写仓库产出，约 10~30 分钟）"
+      ? multi ? "按各品种分别处理（只有明确授权的分支才跑批）" : "完整跑批中（按 SOP 执行、会写仓库产出，约 10~30 分钟）"
       : "问答中（只读现有产出，不跑批不改台账，通常 1~3 分钟）";
   const parallel = multi && CHAT_CONCURRENCY > 1;
-  log(`路由 → ${names}（${mode}${multi ? " ×" + routes.length : ""}）：${String(msg.text).slice(0, 60)}`);
+  log(`路由 → ${names}（${items.map((item) => item.mode).join("+")}）：${String(msg.text).slice(0, 60)}`);
   await sendRaw(
-    `收到，${what}${multi ? `，${parallel ? `${routes.length} 路并行处理` : `${routes.length} 路排队串行`}` : ""}，跑完${multi ? "分几条" : "直接"}回你。` +
-      (notes.length ? `\n（${notes.join("；")}）` : "") +
-      (!isFallback && !wantsRun ? "\n需要完整跑批请明说，例如「FG 重跑一遍夜盘」。" : ""),
+    `收到，${what}${multi ? `，${parallel ? `${routes.length} 路并行处理` : `${routes.length} 路排队串行`}` : ""}，完成后${multi ? "分几条" : "直接"}回你。` +
+      (notes.length ? `\n（${notes.join("；")}）` : ""),
+    target,
   );
   pumpChat().catch((e) => log("pumpChat 异常", String(e)));
 });
@@ -680,16 +1116,22 @@ function lockHolders() {
   return out;
 }
 
-// 问答队列泵：并发窗口内（CHAT_CONCURRENCY）能跑就跑，跑完一个补一个。
-// 每路回复自带路由标签（【FG 玻璃】…），并行时交错的回复用户也分得清是谁说的。
+// 问答队列泵：不同路由可并行；同一路由串行，因为后一条可能要续接前一条的会话。
 async function pumpChat() {
   while (busy < CHAT_CONCURRENCY && chatQueue.length) {
-    const item = chatQueue.shift();
+    const index = chatQueue.findIndex((item) => !activeRouteKeys.has(routeKey(item.route)));
+    if (index < 0) break;
+    const [item] = chatQueue.splice(index, 1);
+    const key = routeKey(item.route);
     busy++;
+    activeRouteKeys.add(key);
+    runningItems.add(item);
     handleChat(item)
       .catch((e) => log("pumpChat 异常", String(e)))
       .finally(() => {
         busy--;
+        activeRouteKeys.delete(key);
+        runningItems.delete(item);
         flushQueue("问答结束").catch(() => {});
         pumpChat().catch((e) => log("pumpChat 异常", String(e)));
       });
@@ -697,26 +1139,165 @@ async function pumpChat() {
 }
 
 async function handleChat(item) {
-  const { route, text, scope } = item;
+  const { route, text, promptText, scope } = item;
   const t0 = Date.now();
+  item.startedAt = t0;
+  let continuedSession = "";
   try {
-    const { code, out } = await runAgent(route, text, item.mode, scope);
+    CHAT_CONTEXT.markRunning(item.id, t0);
+    // 续办一个未启动的失败任务时，不能越过它去接更早的同路由 session。
+    const prior = item.resumed ? null : CHAT_CONTEXT.continuable(item.peer, route, t0, item.id);
+    continuedSession = item.resumed ? item.resumeSessionId : prior?.sessionId || "";
+    const history = CHAT_CONTEXT.history(item.peer, {
+      now: t0,
+      excludeGroup: item.groupId,
+      excludeSessionId: continuedSession,
+    });
+    if (continuedSession) log(`续接 ${route.label || route.agent}：${continuedSession}`);
+    else if (history.length) log(`跨路由承接 ${history.length} 轮最近对话 → ${route.label || route.agent}`);
+
+    const result = await runAgent(route, promptText, item.mode, scope, {
+      sessionId: continuedSession,
+      history,
+      onProgress: (step) => { item.lastStep = step; },
+      onSession: (sessionId) => {
+        item.sessionId = sessionId;
+        try { CHAT_CONTEXT.saveSession(item.id, sessionId); } catch (e) { log("session 持久化失败", String(e?.message || e)); }
+      },
+    });
+    const { code, parsed, stderr, droppedLines = 0 } = result;
+    const sessionId = parsed.sessionId || result.sessionId || item.sessionId || "";
+    item.sessionId = sessionId;
     const secs = Math.round((Date.now() - t0) / 1000);
-    const body = (out || "").trim();
+    let body = cleanWeChatText(parsed.text, { labels: REPLY_LABELS });
+    if (parsed.textTruncated && body) body += "\n…（原始答复过长，已省略后半部分）";
     const tag = route.label || route.agent;
-    // 标签只进日志：给用户的话里不体现是哪个 agent 在答（2026-12-16 用户裁定）。
-    // 成功回复原本没有日志行 —— 摘掉标签后必须补一行，否则出问题无从复盘。
-    log(`回复 ${tag}（${item.mode}，退出码 ${code}，用时 ${secs}s）：${body.slice(0, 200).replace(/\s+/g, " ")}`);
+    // 只有 slot-run 明确写出等锁标记、退出码 75 且没有正文时才记 not-started。
+    // agent 自己也可退出 75；首事件前超时、非零退出、输出丢失乃至 spawn 异常都按可能已启动处理。
+    const notStarted = isLockNotStarted(code, body, stderr);
+    const launchState = notStarted ? "not-started" : "started";
+    item.launchState = launchState;
+    // 超大事件可能正是最终答复；有丢行时绝不能把旧结论记成正常 success。
+    const status = code === 0 && body && !droppedLines ? "success" : body ? "partial" : "failed";
+    const errorReason = parsed.error || briefError(stderr);
+    const restartConfirmationNeeded = item.mode === "run" && !sessionId && launchState !== "not-started";
+    const restartHint = "请核对已有产出；确认允许从头重跑后，发「确认从头重跑」。";
+    const dropNotice = droppedLines
+      ? `有 ${droppedLines} 条输出事件超过安全上限，未能完整读取；以上可能不是完整最终结论。` +
+        (restartConfirmationNeeded ? restartHint : "你发「继续」可核对续办。")
+      : "";
+    let reply;
+    let notice = "";
+
     if (code === 124) {
-      await sendRaw(`超时被杀（用时 ${secs}s）。问题可以拆小一点再问，或发「状态」看本机负载。`);
+      if (body) {
+        reply = body;
+        notice = `这次在${parsed.lastStep}中断，以上是中断前已经写出的内容；未完成部分没有硬编。` +
+          (restartConfirmationNeeded ? restartHint : "你发「继续」可接着处理。");
+      } else {
+        reply = `这次在${parsed.lastStep}中断，还没有形成可靠结论。` +
+          (restartConfirmationNeeded ? `这项跑批可能已经启动。${restartHint}` : "你发「继续」，我接着处理。");
+      }
+    } else if (notStarted) {
+      reply = "这项任务一直在等执行空档，本次没有跑起来。你发「继续」，我会重新排队。";
+    } else if (code !== 0 && !body) {
+      reply = `没办成：${errorReason}。` + (restartConfirmationNeeded ? `\n这项跑批可能已经启动。${restartHint}` : "");
     } else if (code !== 0) {
-      await sendRaw(`执行失败（退出码 ${code}，用时 ${secs}s）。输出末段：\n${body.slice(-1200) || "(无输出)"}`);
+      reply = body;
+      notice = `这次处理在${parsed.lastStep}未完整结束；以上是已经写出的内容，未完成部分没有硬编。\n失败原因：${errorReason}` +
+        (restartConfirmationNeeded ? `\n${restartHint}` : "");
+    } else if (droppedLines) {
+      reply = body || "这次有输出事件超过安全上限，没有形成可确认完整的答复。";
+      notice = dropNotice;
+    } else if (!body) {
+      reply = "这次没有形成可发送的答复。" + (restartConfirmationNeeded ? restartHint : "你发「继续」，我会接着处理。");
     } else {
-      await sendRaw(body.slice(-(CFG.reply_tail || 3000)) || "(无输出)");
+      reply = body;
+    }
+    if (dropNotice && notice && notice !== dropNotice) notice += `\n${dropNotice}`;
+    else if (dropNotice && !notice) notice = dropNotice;
+
+    const limited = notice ? limitReplyWithNotice(reply, notice, REPLY_MAX) : limitReply(reply, REPLY_MAX);
+    const finalReply = cleanWeChatText(limited, { labels: REPLY_LABELS });
+    log(
+      `回复 ${tag}（${item.mode}，退出码 ${code}，用时 ${secs}s，${status}）：` +
+        `${finalReply.slice(0, 200).replace(/\s+/g, " ")}`,
+    );
+    // 终态和完整答复先持久化，再尝试微信发送。崩溃发生在发送窗口时，重启只补发原文，
+    // 不会把已经完成的 agent（尤其跑批）误标成需要重新执行的 interrupted。
+    CHAT_CONTEXT.record({
+      taskId: item.id,
+      peer: item.peer,
+      account: item.account,
+      groupId: item.groupId,
+      routeKey: routeKey(route),
+      route,
+      text,
+      promptText,
+      scope,
+      answer: finalReply,
+      sessionId,
+      resumed: item.resumed,
+      launchState,
+      mode: item.mode,
+      status,
+      delivered: false,
+      enqueuedAt: item.enqueuedAt,
+      startedAt: t0,
+      completedAt: Date.now(),
+    });
+    let delivered = false;
+    try {
+      delivered = await deliverChatReply(item, finalReply);
+    } catch (e) {
+      log(`答复发送异常 ${tag}（peer=${item.peer}）：${String(e?.message || e)}`);
+    }
+    if (!delivered) log(`答复未送达 ${tag}（peer=${item.peer}）；上下文不会记成已发送`);
+    try {
+      CHAT_CONTEXT.markDelivered(item.id, delivered);
+    } catch (e) {
+      // 已持久化 success + answer + delivered=false 时，后续只会补发，不会重跑 agent。
+      CONTEXT_ERROR = String(e?.message || e);
+      log("送达状态保存失败", CONTEXT_ERROR);
     }
   } catch (e) {
     log(`处理异常 ${route.label || route.agent}：${String(e?.message || e)}`);
-    await sendRaw(`处理异常：${String(e?.message || e)}`);
+    const answer = `没办成：${briefError(String(e?.message || e))}。`;
+    try {
+      CHAT_CONTEXT.record({
+        taskId: item.id,
+        peer: item.peer,
+        account: item.account,
+        groupId: item.groupId,
+        routeKey: routeKey(route),
+        route,
+        text,
+        promptText,
+        scope,
+        answer,
+        sessionId: item.sessionId || continuedSession,
+        resumed: item.resumed,
+        launchState: item.launchState || "",
+        mode: item.mode,
+        status: "failed",
+        delivered: false,
+        enqueuedAt: item.enqueuedAt,
+        startedAt: t0,
+        completedAt: Date.now(),
+      });
+    } catch (saveError) {
+      CONTEXT_ERROR = String(saveError?.message || saveError);
+      log("任务异常终态保存失败", CONTEXT_ERROR);
+    }
+    let delivered = false;
+    try {
+      delivered = await deliverChatReply(item, answer);
+    } catch (sendError) {
+      log(`异常答复发送失败：${String(sendError?.message || sendError)}`);
+    }
+    try { CHAT_CONTEXT.markDelivered(item.id, delivered); } catch {}
+  } finally {
+    if (item.progressTimer) clearTimeout(item.progressTimer);
   }
 }
 
@@ -739,6 +1320,14 @@ const server = http.createServer((req, res) => {
       routes: ROUTES.map((r) => r.label || r.agent),
       fallback: FALLBACK ? FALLBACK.label || FALLBACK.agent : null,
       mem_available_mb: Math.round(memAvailableKB() / 1024),
+      chat: {
+        running: runningItems.size,
+        queued: chatQueue.length,
+        concurrency: CHAT_CONCURRENCY,
+        context_turns: CHAT_CONTEXT?.turns.length || 0,
+        persistence: CHAT_CONTEXT ? "ok" : "degraded",
+        persistence_error: CONTEXT_ERROR.slice(0, 160),
+      },
       // 发送端健康度：`degraded=true` 意味着桥在退避、播报发不出去，
       // 而 getReplyCapability 仍会报「可回复」—— 只有这里看得出真相。
       send: {
@@ -755,6 +1344,11 @@ const server = http.createServer((req, res) => {
       throttle: {
         cooldown_sec: Math.round(THROTTLE_MS / 1000),
         suppressed_total: throttledTotal,
+      },
+      // 播报元数据：degraded_total 是「声明为预测却缺字段、被降级成不适用口径发出」的条数。
+      // 不为 0 说明有生产者该补 meta 而没补（只降级、不丢消息，所以消息照发）。
+      meta: {
+        degraded_total: degradedTotal,
       },
     });
   }
@@ -773,7 +1367,7 @@ const server = http.createServer((req, res) => {
     // 报文解析在 bridge/payload.mjs（带回归测试）—— 曾经在这里用 `doc.text || ""` 取值，
     // 钉钉 text 报文的 doc.text 是对象，String() 之后就成了字面量 "[object Object]"
     // 一路发到微信上，而接口仍回 errcode:0，调用方以为成功了。
-    const { title, text, source, file, rejected } = parsePushPayload(
+    const { title, text, source, file, meta: parsedMeta, rejected } = parsePushPayload(
       raw,
       req.url === "/dingtalk" ? "dingtalk-shim" : "http",
     );
@@ -783,6 +1377,19 @@ const server = http.createServer((req, res) => {
       // dt_push.py 一类调用方会检查 errcode 并把 errmsg 打到 stderr，这样才看得见。
       log(`入队被拒（${req.url}）：${rejected}`);
       return send({ errcode: 400, errmsg: rejected }, 400);
+    }
+
+    // 播报元数据（合约号 / 预测区间 / 预测时间，见 bridge/push-meta.mjs）：
+    //   · 钉钉兼容报文一律不给 meta —— 外部 webhook 不该决定这条推送说的是哪个合约、预测哪一天。
+    //   · 原生报文声明 kind=prediction 就必须三项齐全；缺项直接 400 拒绝，不静默降级：
+    //     HTTP 调用方能立刻看到失败并修正（文件队列那条路由 client/push.py 只告警、不丢消息，
+    //     由 flushQueue 发送时降级成「不适用」并在正文前加 ⚠）。
+    const { meta: docMeta, missing, degraded } = degradeIfIncomplete(
+      req.url === "/dingtalk" ? undefined : parsedMeta,
+    );
+    if (degraded) {
+      log(`入队被拒（${req.url}）：声明为预测但缺少 ${missing.join("/")}（source=${source}）`);
+      return send({ errcode: 400, errmsg: `prediction push missing fields: ${missing.join(",")}` }, 400);
     }
 
     // 附件白名单（见 validateMedia）：不在白名单/文件不存在/超限 → 拒绝入队，如实回 400
@@ -836,6 +1443,14 @@ const server = http.createServer((req, res) => {
           source,
           title: String(title).slice(0, 120),
           text: body,
+          // 元数据随条目落盘：flush 时按它渲染「合约 / 预测区间 / 预测时间」标准行。
+          // 落的是归一化后的值（占位词已清成空串），钉钉兼容报文一律是三项全空的告警口径。
+          meta: {
+            kind: docMeta.kind,
+            contract: docMeta.contract,
+            band: docMeta.band,
+            at: docMeta.at,
+          },
           ...(mediaAbs ? { file: mediaAbs } : {}),
         },
         null,
@@ -871,6 +1486,55 @@ async function mirrorDingtalk(title, text, source) {
   log("钉钉镜像结果", JSON.stringify(r).slice(0, 200));
 }
 
+// ------------------------------------------------------------------ 启动恢复
+async function recoverPersistentTasks() {
+  if (!CHAT_CONTEXT) return;
+  const { queued, interrupted } = CHAT_CONTEXT.recover();
+  for (const turn of queued) {
+    const route = routeForTurn(turn);
+    if (!route) {
+      CHAT_CONTEXT.record({
+        ...turn,
+        status: "failed",
+        answer: "服务恢复时找不到原任务路由，没有重新执行。请把原需求重新发一次。",
+        completedAt: Date.now(),
+      });
+      continue;
+    }
+    const item = {
+      id: turn.taskId,
+      groupId: turn.groupId,
+      peer: turn.peer,
+      account: turn.account || ACCOUNT,
+      route,
+      text: turn.text,
+      promptText: turn.promptText || turn.text,
+      resumeSessionId: turn.sessionId || "",
+      resumed: turn.resumed,
+      launchState: turn.launchState || "",
+      mode: modeForRecovery(turn, route),
+      scope: scopeForRecovery(turn, route),
+      enqueuedAt: turn.enqueuedAt || Date.now(),
+      startedAt: 0,
+      lastStep: "等待执行空档",
+      progressSent: false,
+      sessionId: turn.sessionId || "",
+    };
+    item.progressTimer = setTimeout(() => sendAutomaticProgress(item), PROGRESS_AFTER_MS);
+    chatQueue.push(item);
+  }
+  // running 可能已经产生副作用：只告知中断，绝不自动重跑；由用户发「继续」明确续办。
+  for (const turn of interrupted) {
+    const notice = `服务恢复后发现上一项处理中断：${taskSummary(turn.text)}。没有自动重跑；你发「继续」，我再核对已有进度后续办。`;
+    const delivered = await sendRaw(notice, { peer: turn.peer, account: turn.account || ACCOUNT });
+    CHAT_CONTEXT.markDelivered(turn.taskId, delivered, notice);
+  }
+  if (queued.length || interrupted.length) {
+    log(`SQLite 任务恢复：重新排队 ${queued.length} 项，等待明确续办 ${interrupted.length} 项`);
+  }
+  if (chatQueue.length) pumpChat().catch((e) => log("恢复队列执行异常", String(e)));
+}
+
 // ------------------------------------------------------------------ 启动
 async function main() {
   await client.init();
@@ -893,6 +1557,11 @@ async function main() {
   }
 
   server.listen(PORT, HOST, () => log(`HTTP 桥监听 ${HOST}:${PORT}（/push /dingtalk /notify /health）`));
+  try {
+    await recoverPersistentTasks();
+  } finally {
+    finishRecovery();
+  }
   setInterval(() => flushQueue("timer").catch(() => {}), FLUSH_INTERVAL);
 }
 

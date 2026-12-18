@@ -19,12 +19,21 @@
   echo "正文" | push.py --title "标题" --stdin
   push.py --source nightly-report --title ... --text ...   # source 用于日志与排查
   push.py --status                                         # 查看队列积压与上下文状态
+
+播报元数据（2026-12-18 用户要求「任何推送都要带合约号、预测的区间、预测时间」）：
+  --kind prediction|alert   这条推送的性质（缺省 alert）
+  --contract 合约号   --band 预测区间   --at 预测时间
+  桥端会把三项渲染成正文里的标准行（bridge/push-meta.mjs）：
+    · kind=prediction：三项必须是真实值，缺项由桥降级成「不适用」并在正文前加 ⚠ 说明；
+    · kind=alert（缺省）：告警 / 状态 / 榜单这类没有预测值的推送，缺项显示「不适用」。
+  本客户端只透传调用方给的值：占位词（无 / 暂无 / 不适用 …）一律当没给，绝不派生、绝不编造。
 """
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import re
 import sys
 import time
 import uuid
@@ -41,6 +50,43 @@ CONFIG = Path(os.environ.get("BRIDGE_CONFIG") or (ROOT / "config.json"))
 MAX_PENDING = int(os.environ.get("BRIDGE_MAX_PENDING") or 60)   # 超限丢最旧（时效优先）
 MAX_TEXT = 3800                                                  # 超长由桥再分片，这里先兜一道
 
+# ---- 播报元数据（与 bridge/push-meta.mjs 同一口径，两边各有一份实现，改动要同步）----
+KIND_PREDICTION = "prediction"
+KIND_ALERT = "alert"
+FIELD_LABELS = {"contract": "合约", "band": "预测区间", "at": "预测时间"}
+# 「看起来填了、其实等于没填」的值：预测类推送里出现这些一律按缺失处理，
+# 否则「合约：无」会被当成真实合约号发出去，比不写更糟。
+PLACEHOLDER = re.compile(r"^(不适用|无|暂无|未知|待定|未定|缺|空|—+|−+|-+|\?+|n/?a|none|null|undefined|nil)$",
+                         re.I)
+
+
+def clean_value(v) -> str:
+    """单个字段清洗：非字符串/数字、空白、占位词 → ""；其余压成单行并限长。"""
+    if isinstance(v, bool):
+        return ""
+    if isinstance(v, (int, float)):
+        if v != v or v in (float("inf"), float("-inf")):
+            return ""
+        v = str(v)
+    if not isinstance(v, str):
+        return ""
+    s = " ".join(v.split())
+    if not s or PLACEHOLDER.match(s):
+        return ""
+    return s[:120]
+
+
+def build_meta(kind: str = "", contract: str = "", band: str = "", at: str = "") -> dict:
+    """归一化一份 meta。未知 kind 一律按 alert（只显示不适用），不因为写了奇怪的 kind 就跳过校验。"""
+    k = (kind or "").strip().lower()
+    if k not in (KIND_PREDICTION, KIND_ALERT):
+        k = KIND_ALERT
+    return {"kind": k, "contract": clean_value(contract), "band": clean_value(band), "at": clean_value(at)}
+
+
+def missing_fields(meta: dict) -> list:
+    return [k for k in FIELD_LABELS if not (meta or {}).get(k)]
+
 
 def _bridge_url() -> str:
     if os.environ.get("BRIDGE_URL"):
@@ -52,7 +98,7 @@ def _bridge_url() -> str:
         return "http://127.0.0.1:8787"
 
 
-def enqueue(title: str, text: str, source: str = "manual", media: str = "") -> Path:
+def enqueue(title: str, text: str, source: str = "manual", media: str = "", meta: dict | None = None) -> Path:
     PENDING.mkdir(parents=True, exist_ok=True)
     SENT.mkdir(parents=True, exist_ok=True)
     text = (text or "").strip()
@@ -64,6 +110,9 @@ def enqueue(title: str, text: str, source: str = "manual", media: str = "") -> P
         "source": source,
         "title": (title or "").strip()[:120],
         "text": text,
+        # 播报元数据：桥端 flush 时按它渲染「合约 / 预测区间 / 预测时间」标准行。
+        # 老条目没有这个键，桥按「三项不适用」的告警口径渲染，不会丢消息。
+        "meta": meta if isinstance(meta, dict) else build_meta(),
     }
     if media:
         doc["file"] = media   # 桥端 flush 时先发附件再发正文
@@ -130,6 +179,11 @@ def main() -> int:
     ap.add_argument("--media", default="", help="附件文件的路径（桥端按 media_roots 白名单校验后随消息发出）")
     ap.add_argument("--stdin", action="store_true", help="从 stdin 读正文")
     ap.add_argument("--source", default="manual", help="来源标记，便于排查")
+    ap.add_argument("--kind", default="", choices=["", KIND_ALERT, KIND_PREDICTION],
+                    help="推送性质：prediction=预测（三项必须真实齐全）；alert=告警/状态（缺省，缺项显示不适用）")
+    ap.add_argument("--contract", default="", help="合约号（原文里的真实值，没有就不给）")
+    ap.add_argument("--band", default="", help="预测区间（原文里写明的区间，没有就不给）")
+    ap.add_argument("--at", default="", help="预测时间（原文里写明的目标交易日/执行日，没有就不给）")
     ap.add_argument("--status", action="store_true", help="查看队列与上下文状态")
     a = ap.parse_args()
 
@@ -161,7 +215,16 @@ def main() -> int:
             return 1
         media = str(p.resolve())
 
-    path = enqueue(a.title or a.source, text, a.source, media=media)
+    meta = build_meta(a.kind, a.contract, a.band, a.at)
+    if meta["kind"] == KIND_PREDICTION:
+        miss = missing_fields(meta)
+        if miss:
+            # 只吵、不丢：仍然入队，由桥在发送时降级成「不适用」并在正文前加 ⚠ 说明。
+            # 这里绝不能替调用方补值 —— 编出来的合约/区间比不写更糟。
+            print("[push] ⚠ 声明为预测但缺少：%s；桥会按「不适用」降级发送（未编造）"
+                  % "、".join(FIELD_LABELS[k] for k in miss), file=sys.stderr)
+
+    path = enqueue(a.title or a.source, text, a.source, media=media, meta=meta)
     print(f"[push] 已入队 {path.name}（title={a.title or a.source} source={a.source}"
           f"{' +附件 ' + media if media else ''}）")
     notify_bridge()

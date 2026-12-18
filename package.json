@@ -8,14 +8,14 @@
     "start": "node bridge/bot.mjs",
     "login": "node bridge/login.mjs",
     "push": "python3 client/push.py",
-    "test": "node tests/intent.test.mjs && node tests/payload.test.mjs && node tests/throttle.test.mjs"
+    "test": "node tests/intent.test.mjs && node tests/payload.test.mjs && node tests/throttle.test.mjs && node tests/reply.test.mjs && node tests/chat-context.test.mjs && node tests/bot-flow.test.mjs && node tests/recovery-flow.test.mjs && node tests/push-meta.test.mjs"
   },
   "dependencies": {
     "qrcode-terminal": "^0.12.0",
     "wechat-channel": "^1.1.0"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=22.13"
   },
   "license": "MIT",
   "keywords": [
